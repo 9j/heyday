@@ -269,6 +269,24 @@ private func message(
         #expect(plain.path(for: .setAside) == "Set Aside")
     }
 
+    @Test func existingLabelsWithMatchingNameAreUsedAutomaticallyOnBridge() {
+        let withLabels = MailboxDirectory(mailboxes: [
+            Mailbox(path: "INBOX", name: "INBOX", role: .inbox),
+            Mailbox(path: "Folders", name: "Folders", role: nil, isSelectable: false),
+            Mailbox(path: "Folders/The Feed", name: "The Feed", role: nil),
+            Mailbox(path: "Labels", name: "Labels", role: nil, isSelectable: false),
+            Mailbox(path: "Labels/Reply Later", name: "Reply Later", role: nil),
+            Mailbox(path: "Labels/Set Aside", name: "Set Aside", role: nil),
+        ])
+        let withBoth = MailboxDirectory(mailboxes: withLabels.mailboxes + [
+            Mailbox(path: "Folders/Set Aside", name: "Set Aside", role: nil),
+        ])
+
+        #expect(withLabels.path(for: .setAside) == "Labels/Set Aside")
+        #expect(withLabels.path(for: .replyLater) == "Labels/Reply Later")
+        #expect(withBoth.path(for: .setAside) == "Folders/Set Aside")
+    }
+
     @Test func userFoldersAreGroupedUnderTheContainersTheServerKeepsThemIn() {
         let directory = MailboxDirectory(mailboxes: [
             Mailbox(path: "INBOX", name: "INBOX", role: .inbox),
@@ -517,6 +535,19 @@ private func message(
 
         #expect(server.transcript.contains(#"UID MOVE 7 "Set Aside""#))
         #expect(!server.transcript.contains("CREATE"))
+    }
+
+    @Test func movingFromAllMailToALabelFallsBackToCopyWhenMoveIsRefused() async throws {
+        let (service, server) = service([
+            ("SELECT", "* 1 EXISTS\r\n{tag} OK\r\n"),
+            ("UID MOVE", "{tag} NO Cannot move out of All Mail\r\n"),
+            ("UID COPY", "{tag} OK\r\n"),
+        ])
+
+        try await service.move([.init(mailbox: "All Mail", uid: 42)], to: "Labels/Set Aside")
+
+        #expect(server.transcript.contains(#"UID MOVE 42 "Labels/Set Aside""#))
+        #expect(server.transcript.contains(#"UID COPY 42 "Labels/Set Aside""#))
     }
 
     @Test func aDroppedConnectionIsRedialledOnce() async throws {

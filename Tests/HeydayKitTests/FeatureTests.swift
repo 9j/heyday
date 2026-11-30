@@ -596,6 +596,27 @@ private func page(_ uids: [UInt32], hasMore: Bool = false) -> SummaryPage {
         #expect(state.assignments != FolderAssignments())
     }
 
+    @Test func reassigningWhileChoosingSettlesTheFolderAndClearsTheSheet() {
+        var state = loaded
+        _ = feature.reduce(&state, .folderNeeded(.setAside, path: "Folders/Set Aside", for: waiting))
+        _ = feature.reduce(&state, .creationFinished(.setAside, .failure(refusal), at: now))
+        #expect(state.choice?.folder == .setAside)
+
+        let effects = feature.reduce(&state, .reassigned(.setAside, path: "Labels/Set Aside", at: now))
+
+        #expect(state.choice == nil)
+        #expect(state.assignments?[.setAside] == "Labels/Set Aside")
+        #expect(effects == [.save(assigned(.setAside, to: "Labels/Set Aside")), .deliver(ids: waiting, to: "Labels/Set Aside")])
+    }
+
+    @Test func successfulCreationRemembersTheCreatedPath() {
+        var state = loaded
+        _ = feature.reduce(&state, .folderNeeded(.setAside, path: "Folders/Set Aside", for: waiting))
+        _ = feature.reduce(&state, .creationFinished(.setAside, .success(()), at: now))
+
+        #expect(state.createdPaths.contains("Folders/Set Aside"))
+    }
+
     @Test func nothingIsSettledBeforeTheSavedAssignmentsAreLoaded() {
         var state = AppFoldersFeature.State()
 

@@ -415,20 +415,27 @@ private struct FolderSettings: View {
     let workspace: Workspace
 
     var body: some View {
-        Form {
-            Section {
-                ForEach(MailboxDirectory.AppFolder.allCases, id: \.self) { folder in
-                    Picker(folder.rawValue, selection: assignment(of: folder)) {
-                        Text("Automatic: \(workspace.directory.path(for: folder))").tag(String?.none)
-                        Divider()
-                        ForEach(choices(for: folder), id: \.path) { choice in
-                            Text(choice.label).tag(Optional(choice.path))
+        if workspace.appFolders.state.assignments != nil {
+            Form {
+                Section {
+                    ForEach(MailboxDirectory.AppFolder.allCases, id: \.self) { folder in
+                        Picker(folder.rawValue, selection: assignment(of: folder)) {
+                            Text("Automatic: \(workspace.directory.path(for: folder))").tag(String?.none)
+                            Divider()
+                            ForEach(choices(for: folder), id: \.path) { choice in
+                                Text(choice.label).tag(Optional(choice.path))
+                            }
                         }
                     }
+                } footer: {
+                    Text("Automatic matches an existing folder or label with the same name, or creates one on first use.")
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            .formStyle(.grouped)
+        } else {
+            ProgressView()
         }
-        .formStyle(.grouped)
     }
 
     /// The mailboxes on offer: the person's folders and labels, plus wherever the

@@ -6,6 +6,9 @@ import SwiftUI
 struct ConversationMenu: View {
     let workspace: Workspace
     let conversations: [Conversation]
+    /// When available (e.g. from an open thread or Feed card), avoids re-fetching from IMAP
+    /// and preserves any images the reader already revealed.
+    var loadedThread: ThreadFeature.Loaded? = nil
 
     @Environment(\.compose) private var compose
 
@@ -74,6 +77,51 @@ struct ConversationMenu: View {
             }
         }
 
+        if let single {
+            Divider()
+            if single.messages.count > 1 {
+                Menu("Print", systemImage: "printer") {
+                    Button("Entire Thread (\(single.messages.count) messages)…", systemImage: "doc.on.doc") {
+                        printConversation(single, scope: .entireThread)
+                    }
+                    Button("Latest Message…", systemImage: "doc.text") {
+                        printConversation(single, scope: .singleMessage(single.latest.id))
+                    }
+                    if single.messages.count <= 15 {
+                        Divider()
+                        ForEach(Array(single.messages.enumerated()), id: \.element.id) { index, summary in
+                            Button(messageMenuLabel(index: index, summary: summary)) {
+                                printConversation(single, scope: .singleMessage(summary.id))
+                            }
+                        }
+                    }
+                }
+                Menu("Download Original (.eml)", systemImage: "arrow.down.doc") {
+                    Button("Latest Message…") {
+                        workspace.downloadOriginal(messageID: single.latest.id, in: single, loaded: loadedThread)
+                    }
+                    Button("All \(single.messages.count) Messages…") {
+                        workspace.downloadAllOriginals(for: single, loaded: loadedThread)
+                    }
+                    if single.messages.count <= 15 {
+                        Divider()
+                        ForEach(Array(single.messages.enumerated()), id: \.element.id) { index, summary in
+                            Button(messageMenuLabel(index: index, summary: summary)) {
+                                workspace.downloadOriginal(messageID: summary.id, in: single, loaded: loadedThread)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Button("Print…", systemImage: "printer") {
+                    printConversation(single, scope: .singleMessage(single.latest.id))
+                }
+                Button("Download Original (.eml)…", systemImage: "arrow.down.doc") {
+                    workspace.downloadOriginal(messageID: single.latest.id, in: single, loaded: loadedThread)
+                }
+            }
+        }
+
         if let sender = single?.latest.from {
             Divider()
             Menu("Deliver \(sender.displayName) to", systemImage: "tray.and.arrow.down") {
@@ -94,6 +142,23 @@ struct ConversationMenu: View {
         if workspace.canMove(conversations, to: .role(.trash)) {
             Button("Move to Trash", systemImage: "trash", role: .destructive) { workspace.move(conversations, to: .role(.trash)) }
         }
+    }
+
+    private func printConversation(_ conversation: Conversation, scope: MailExport.PrintScope) {
+        if let loadedThread {
+            workspace.printLoadedThread(loadedThread, subject: conversation.subject, scope: scope)
+        } else {
+            workspace.printConversation(conversation, scope: scope)
+        }
+    }
+
+    private func messageMenuLabel(index: Int, summary: MessageSummary) -> String {
+        let sender = summary.from?.displayName ?? "Unknown Sender"
+        if let date = summary.date {
+            let formatted = ThreadTimestamp.text(for: date, now: .now, calendar: .current, locale: .current)
+            return "\(index + 1). \(sender) — \(formatted)"
+        }
+        return "\(index + 1). \(sender)"
     }
 }
 

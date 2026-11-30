@@ -100,9 +100,20 @@ public struct MailboxDirectory: Equatable, Sendable {
     public var inbox: String { path(for: .inbox) ?? "INBOX" }
 
     /// Where an app folder is when it goes by its own name, or where one would be made.
+    /// Prefers an exact folder match (`Folders/Set Aside` or `Set Aside`), then falls back
+    /// to an existing selectable label/folder with the same leaf name (e.g. Proton's
+    /// `Labels/Set Aside`) before proposing a brand-new folder path.
     public func path(for folder: AppFolder) -> String {
         let fresh = path(forNewFolderNamed: folder.rawValue)
-        return mailboxes.first { $0.path == fresh || $0.path == folder.rawValue }?.path ?? fresh
+        if let exact = mailboxes.first(where: { $0.path == fresh || $0.path == folder.rawValue }) {
+            return exact.path
+        }
+        if let existing = mailboxes.first(where: {
+            $0.isSelectable && $0.role == nil && $0.name.caseInsensitiveCompare(folder.rawValue) == .orderedSame
+        }) {
+            return existing.path
+        }
+        return fresh
     }
 
     /// The path a new folder of this name would have. Proton Mail Bridge only lets
@@ -244,14 +255,23 @@ public struct FullMessage: Identifiable, Hashable, Sendable {
     public let attachments: [Attachment]
     /// Every earlier message id in the conversation, for threading a reply.
     public let references: [String]
+    /// The raw RFC 5322 message bytes as delivered by the server, for `.eml` export.
+    public let raw: Data
 
     public var id: MessageSummary.ID { summary.id }
 
-    public init(summary: MessageSummary, html: String, attachments: [Attachment] = [], references: [String] = []) {
+    public init(
+        summary: MessageSummary,
+        html: String,
+        attachments: [Attachment] = [],
+        references: [String] = [],
+        raw: Data = Data()
+    ) {
         self.summary = summary
         self.html = html
         self.attachments = attachments
         self.references = references
+        self.raw = raw
     }
 }
 

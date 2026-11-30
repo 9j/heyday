@@ -143,7 +143,7 @@ private struct FeedCard: View {
         .background(Color.textBackground, in: shape)
         .overlay(shape.strokeBorder(.separator.opacity(0.7)))
         .shadow(color: .black.opacity(0.05), radius: 10, y: 2)
-        .contextMenu { ConversationMenu(workspace: workspace, conversations: [conversation]) }
+        .contextMenu { ConversationMenu(workspace: workspace, conversations: [conversation], loadedThread: loaded) }
         .motion(Motion.layout, value: isExpanded)
         .motion(Motion.layout, value: messageTranslation?.isShown)
         .motion(Motion.layout, value: isShownAsSent)
@@ -233,7 +233,7 @@ private struct FeedCard: View {
             Button("Reply", systemImage: "arrowshape.turn.up.left") { compose(.reply(to: latest.id)) }
             Button("Forward", systemImage: "arrowshape.turn.up.right") { compose(.forward(latest.id)) }
             Divider()
-            ConversationMenu(workspace: workspace, conversations: [conversation])
+            ConversationMenu(workspace: workspace, conversations: [conversation], loadedThread: loaded)
         } label: {
             Label("Options for This Newsletter", systemImage: "ellipsis")
                 .labelStyle(.iconOnly)

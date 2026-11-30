@@ -49,6 +49,24 @@ public struct ProtectedBody: Equatable, Sendable {
     public let quotableHTML: String
     public let images: [HeldImage]
     public let report: PrivacyReport
+
+    /// The protected body prepared for static printing: fetched remote images are
+    /// inlined as `data:` URLs, and un-fetched held-back images become quiet,
+    /// non-interactive print notes instead of clickable placeholders.
+    public func htmlForPrinting(loadedImages: [Int: RemoteImage]) -> String {
+        displayHTML.replacing(
+            /<span class="heyday-image" data-heyday-image="(\d+)"[^>]*><span class="heyday-image-label">[^<]*<\/span><\/span>/
+        ) { match in
+            guard let index = Int(match.1), images.indices.contains(index) else { return "" }
+            let held = images[index]
+            if let remote = loadedImages[index] {
+                return held.html(showing: remote)
+            }
+            let alt = held.tag["alt"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let note = alt.isEmpty ? "Image held back" : "Image held back: \(alt)"
+            return "<span class=\"heyday-print-held-image\">[\(HTMLText.escape(note))]</span>"
+        }
+    }
 }
 
 /// Takes the tracking out of an email's HTML.

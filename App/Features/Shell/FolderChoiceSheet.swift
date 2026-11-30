@@ -67,12 +67,14 @@ struct FolderChoiceSheet: View {
                     workspace.appFolders.send(.choiceCancelled(choice.folder))
                 }
                 Button(source == .existing ? "Use This Mailbox" : "Make Folder", action: confirm)
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canConfirm)
             }
         }
         .padding(20)
         .frame(width: 480)
+        .tint(HeydayTheme.rose)
     }
 
     private var canConfirm: Bool {

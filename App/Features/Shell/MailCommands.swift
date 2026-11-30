@@ -18,15 +18,30 @@ struct ConversationTranslation {
     let toggle: () -> Void
 }
 
+/// Printing and original `.eml` export for the conversation open in the window in front.
+struct ConversationExport {
+    let messageCount: Int
+    /// Prints directly for a single message, or opens the thread-vs-single print sheet.
+    let printDefault: () -> Void
+    /// Prints the entire thread immediately.
+    let printThread: () -> Void
+    /// Saves the active message as a raw `.eml` file.
+    let downloadOriginal: () -> Void
+    /// Saves every message in a multi-message thread as numbered `.eml` files.
+    let downloadAllOriginals: (() -> Void)?
+}
+
 extension FocusedValues {
     @Entry var mailWindow: MailWindow?
     @Entry var conversationTranslation: ConversationTranslation?
+    @Entry var conversationExport: ConversationExport?
 }
 
 /// The app's own menus, with Mail's shortcuts where Mail has one.
 struct MailCommands: Commands {
     @FocusedValue(\.mailWindow) private var window
     @FocusedValue(\.conversationTranslation) private var translation
+    @FocusedValue(\.conversationExport) private var conversationExport
 
     /// The lists reachable with ⌘1 to ⌘6.
     private static let numberedListings: [Listing] = [
@@ -51,6 +66,30 @@ struct MailCommands: Commands {
                 window?.services.beginAddingAccount()
             }
             .disabled(window == nil)
+        }
+
+        CommandGroup(replacing: .printItem) {
+            let single = window?.selection.count == 1 ? window?.selection.first : nil
+
+            Button("Print…") {
+                if let conversationExport {
+                    conversationExport.printDefault()
+                } else if let window, let single {
+                    let scope: MailExport.PrintScope = single.messages.count > 1
+                        ? .entireThread
+                        : .singleMessage(single.latest.id)
+                    window.workspace.printConversation(single, scope: scope)
+                }
+            }
+            .keyboardShortcut("p", modifiers: .command)
+            .disabled(conversationExport == nil && single == nil)
+
+            if let conversationExport, conversationExport.messageCount > 1 {
+                Button("Print Entire Thread (\(conversationExport.messageCount) messages)…") {
+                    conversationExport.printThread()
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+            }
         }
 
         CommandGroup(after: .textEditing) {
@@ -111,6 +150,21 @@ struct MailCommands: Commands {
             Button(translation?.isShown == true ? "Show Original" : "Translate") { translation?.toggle() }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .disabled(translation == nil)
+
+            Divider()
+
+            Button("Download Original (.eml)…") {
+                if let conversationExport {
+                    conversationExport.downloadOriginal()
+                } else if let window, let single {
+                    window.workspace.downloadOriginal(messageID: single.latest.id, in: single)
+                }
+            }
+            .disabled(conversationExport == nil && single == nil)
+
+            if let conversationExport, let downloadAll = conversationExport.downloadAllOriginals {
+                Button("Download All Original Messages (.eml)…", action: downloadAll)
+            }
 
             Divider()
 

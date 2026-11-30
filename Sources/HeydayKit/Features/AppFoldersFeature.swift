@@ -66,6 +66,9 @@ public struct AppFoldersFeature: Feature {
         public var assignments: FolderAssignments?
         /// What is under way for each folder. A folder with nothing under way is absent.
         public var setups: [Folder: Setup] = [:]
+        /// Paths created on the server during this session so switching back to Automatic
+        /// does not try to `CREATE` an already-created folder a second time.
+        public var createdPaths: Set<String> = []
         /// Why the assignments could not be read or written, until it has been seen.
         public var storageProblem: String?
 
@@ -160,6 +163,7 @@ public struct AppFoldersFeature: Feature {
 
         case .creationFinished(let folder, .success, let time):
             guard case .creating(let path, let waiting) = state.setups[folder] else { return [] }
+            state.createdPaths.insert(path)
             return settle(folder, at: path, time, delivering: waiting, in: &state)
 
         case .creationFinished(let folder, .failure(let error), _):
@@ -182,8 +186,19 @@ public struct AppFoldersFeature: Feature {
             return []
 
         case .reassigned(let folder, let path, let time):
-            guard var assignments = state.assignments, assignments[folder] != path else { return [] }
-            assignments.assign(path, to: folder, at: time)
+            guard var assignments = state.assignments else { return [] }
+            let pendingSetup = state.setups[folder]
+            guard assignments[folder] != path || pendingSetup != nil else { return [] }
+            if let path {
+                let waiting: [MessageSummary.ID] = switch pendingSetup {
+                case .creating(_, let ids), .choosing(_, _, let ids): ids
+                case nil: []
+                }
+                return settle(folder, at: path, time, delivering: waiting, in: &state)
+            }
+            state.setups[folder] = nil
+            guard assignments[folder] != nil else { return [] }
+            assignments.assign(nil, to: folder, at: time)
             state.assignments = assignments
             return [.save(assignments)]
 

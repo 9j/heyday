@@ -65,7 +65,7 @@ struct MailboxList: View {
         content
             .navigationTitle(presentation.title)
             .subtitled(subtitle)
-            .task {
+            .task(id: workspace.mailboxPath(for: listing)) {
                 if workspace.hasMailbox(for: listing) {
                     store.send(.refreshRequested)
                 }

@@ -157,7 +157,8 @@ public actor IMAPMailService: MailService {
                     summary: MessageSummary(id: id, flags: message.flags, received: message.received, headers: parsed.headers, partialBody: Data()),
                     html: parsed.html,
                     attachments: parsed.attachments,
-                    references: parsed.headers.messageIDs("references")
+                    references: parsed.headers.messageIDs("references"),
+                    raw: raw
                 )
             }
         }
@@ -209,9 +210,25 @@ public actor IMAPMailService: MailService {
         for (source, group) in Dictionary(grouping: ids, by: \.mailbox) where source != mailbox {
             try await withSession { session throws(MailError) in
                 try await session.select(source, readOnly: false)
-                try await session.move(group.map(\.uid), to: mailbox)
+                let uids = group.map(\.uid)
+                do throws(MailError) {
+                    try await session.move(uids, to: mailbox)
+                } catch where error.kind == .refused && Self.isVirtualAllMail(source) && Self.isLabelMailbox(mailbox) {
+                    // Proton Mail Bridge (and some All Mail views) refuse removing a message
+                    // from All Mail when applying a Label; UID COPY applies the label cleanly.
+                    try await session.copy(uids, to: mailbox)
+                }
             }
         }
+    }
+
+    private static func isVirtualAllMail(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower == "all mail" || lower.hasSuffix("/all mail")
+    }
+
+    private static func isLabelMailbox(_ path: String) -> Bool {
+        path.lowercased().hasPrefix("labels/")
     }
 
     public func append(_ message: Data, to mailbox: String) async throws(MailError) {

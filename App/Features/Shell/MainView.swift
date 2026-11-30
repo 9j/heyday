@@ -84,6 +84,15 @@ struct MainView: View {
         } message: { problem in
             Text(problem)
         }
+        .alert(
+            workspace.exportProblem?.title ?? "Couldn’t Export",
+            isPresented: Binding(get: { workspace.exportProblem != nil }, set: { if !$0 { workspace.exportProblem = nil } }),
+            presenting: workspace.exportProblem
+        ) { _ in
+            Button("OK") {}
+        } message: { problem in
+            Text(problem.message)
+        }
         .sheet(item: Binding(
             get: { workspace.appFolders.state.choice },
             set: { choice in
@@ -94,6 +103,7 @@ struct MainView: View {
             }
         )) { choice in
             FolderChoiceSheet(choice: choice, workspace: workspace)
+                .id(choice.id)
         }
     }
 }

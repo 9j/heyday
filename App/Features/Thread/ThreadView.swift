@@ -20,6 +20,8 @@ struct ThreadView: View {
     @State private var showsEarlierMessages = false
     /// Whether the subject has scrolled out of sight.
     @State private var subjectIsOffScreen = false
+    /// Asks whether to print the entire thread or a single message for multi-message threads.
+    @State private var showsPrintSheet = false
     @Environment(\.compose) private var compose
     @Environment(\.horizontalSizeClass) private var widthClass
 
@@ -45,7 +47,7 @@ struct ThreadView: View {
         .background(Color.windowBackground)
         .overlay(alignment: .bottom) {
             if showsActionDock {
-                ThreadActionDock(conversation: conversation, workspace: workspace)
+                ThreadActionDock(conversation: conversation, workspace: workspace, loadedThread: loaded)
                     .padding(.bottom, 16)
             }
         }
@@ -89,6 +91,23 @@ struct ThreadView: View {
             isShown: isTranslationShown,
             toggle: toggleTranslation
         ))
+        .focusedSceneValue(\.conversationExport, ConversationExport(
+            messageCount: summaries.count,
+            printDefault: requestPrint,
+            printThread: { printMessages(.entireThread) },
+            downloadOriginal: downloadActiveOriginal,
+            downloadAllOriginals: summaries.count > 1 ? { workspace.downloadAllOriginals(for: conversation, loaded: loaded) } : nil
+        ))
+        .sheet(isPresented: $showsPrintSheet) {
+            ThreadPrintSheet(
+                subject: subject,
+                messages: summaries,
+                initialSingleMessageID: activeMessageID
+            ) { scope in
+                showsPrintSheet = false
+                printMessages(scope)
+            }
+        }
         .alert("Couldn’t Open the Attachment", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
             Button("OK") {}
         } message: {
@@ -232,9 +251,40 @@ struct ThreadView: View {
                 paragraphs: { translations?.send(.paragraphsRead(id, $0)) },
                 reply: { compose(.reply(to: id)) },
                 forward: { compose(.forward(id)) },
+                printMessage: { printMessages(.singleMessage(id)) },
+                printThread: summaries.count > 1 ? { printMessages(.entireThread) } : nil,
+                downloadOriginal: { workspace.downloadOriginal(messageID: id, in: conversation, loaded: loaded) },
                 problem: { problem = $0 }
             )
         )
+    }
+
+    // MARK: Printing & Exporting
+
+    /// The newest currently-expanded message, falling back to the latest message in the thread.
+    private var activeMessageID: MessageSummary.ID? {
+        openMessages.last ?? summaries.last?.id
+    }
+
+    private func requestPrint() {
+        if summaries.count > 1 {
+            showsPrintSheet = true
+        } else if let only = activeMessageID {
+            printMessages(.singleMessage(only))
+        }
+    }
+
+    private func printMessages(_ scope: MailExport.PrintScope) {
+        if let loaded {
+            workspace.printLoadedThread(loaded, subject: conversation.subject, scope: scope)
+        } else {
+            workspace.printConversation(conversation, scope: scope)
+        }
+    }
+
+    private func downloadActiveOriginal() {
+        guard let target = activeMessageID else { return }
+        workspace.downloadOriginal(messageID: target, in: conversation, loaded: loaded)
     }
 
     // MARK: Translation
@@ -302,15 +352,13 @@ private struct EarlierMessagesButton: View {
 private struct ThreadActionDock: View {
     let conversation: Conversation
     let workspace: Workspace
+    let loadedThread: ThreadFeature.Loaded?
 
     @State private var showsBubbleUp = false
     @Environment(\.compose) private var compose
 
     private var activeBubbleUp: BubbleUp? { workspace.bubbleUp(for: conversation) }
-    private var isInSetAside: Bool {
-        workspace.isSetUp(.setAside)
-            && conversation.messageIDs.allSatisfy { $0.mailbox == workspace.folderPath(.setAside) }
-    }
+    private var isInSetAside: Bool { workspace.isInAppFolder(.setAside, conversation) }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -327,7 +375,7 @@ private struct ThreadActionDock: View {
 
             if isInSetAside {
                 DockActionButton(title: "Put Back", systemImage: "pin.slash", isActive: true) {
-                    workspace.move([conversation], to: .inbox)
+                    workspace.putBackFromSetAside(conversation)
                 }
                 .help("Return to Mebox")
             } else {
@@ -352,7 +400,7 @@ private struct ThreadActionDock: View {
                 }
             }
 
-            DockMoreMenu(conversation: conversation, workspace: workspace)
+            DockMoreMenu(conversation: conversation, workspace: workspace, loadedThread: loadedThread)
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
@@ -399,12 +447,13 @@ private struct DockActionButton: View {
 private struct DockMoreMenu: View {
     let conversation: Conversation
     let workspace: Workspace
+    let loadedThread: ThreadFeature.Loaded?
 
     @State private var isHovering = false
 
     var body: some View {
         Menu {
-            ConversationMenu(workspace: workspace, conversations: [conversation])
+            ConversationMenu(workspace: workspace, conversations: [conversation], loadedThread: loadedThread)
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: "ellipsis")

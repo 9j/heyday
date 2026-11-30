@@ -23,6 +23,10 @@ struct MessageCard: View {
         let paragraphs: ([String]) -> Void
         let reply: () -> Void
         let forward: () -> Void
+        let printMessage: () -> Void
+        /// Non-nil when the conversation has more than one message.
+        let printThread: (() -> Void)?
+        let downloadOriginal: () -> Void
         let problem: (String) -> Void
     }
 
@@ -177,6 +181,12 @@ struct MessageCard: View {
             } else {
                 Button("Load as Sent…", systemImage: "eye", action: loadAsSent)
             }
+            Divider()
+            Button("Print This Message…", systemImage: "printer", action: actions.printMessage)
+            if let printThread = actions.printThread {
+                Button("Print Entire Thread…", systemImage: "doc.on.doc", action: printThread)
+            }
+            Button("Download Original (.eml)…", systemImage: "arrow.down.doc", action: actions.downloadOriginal)
         } label: {
             Label("Options for This Message", systemImage: "ellipsis")
                 .labelStyle(.iconOnly)

@@ -35,6 +35,13 @@ final class Workspace {
     let sync: Store<SyncFeature>
     /// The last thing done to the mail, and the chance to take it back.
     let recentAction: Store<RecentActionFeature>
+    /// Why a print or original-email export could not complete, until dismissed.
+    var exportProblem: ExportProblem?
+
+    struct ExportProblem: Equatable {
+        let title: String
+        let message: String
+    }
 
     @ObservationIgnored private let service: any MailService
     @ObservationIgnored private let imageLoader: any RemoteImageLoader
@@ -277,7 +284,41 @@ final class Workspace {
     func isSetUp(_ folder: MailboxDirectory.AppFolder) -> Bool {
         if appFolders.state.assignments?[folder] != nil { return true }
         let path = directory.path(for: folder)
-        return directory.mailboxes.contains { $0.path == path }
+        return appFolders.state.createdPaths.contains(path)
+            || directory.mailboxes.contains { $0.path == path }
+    }
+
+    /// Whether every message in `conversation` is currently in `folder` — either directly
+    /// from that mailbox or matched by Message-ID when opened from Search (`All Mail`) or Inbox.
+    func isInAppFolder(_ folder: MailboxDirectory.AppFolder, _ conversation: Conversation) -> Bool {
+        guard isSetUp(folder), !conversation.messages.isEmpty else { return false }
+        let path = folderPath(folder)
+        if conversation.messageIDs.allSatisfy({ $0.mailbox == path }) { return true }
+        let known = Set(mailbox(path).state.messages.compactMap(\.messageID))
+        guard !known.isEmpty else { return false }
+        return conversation.messages.allSatisfy { message in
+            message.id.mailbox == path || message.messageID.map(known.contains) == true
+        }
+    }
+
+    /// Returns a Set Aside conversation to Mebox — resolving the Set Aside copy's UID
+    /// when invoked from Search (`All Mail`) or another view so Proton labels are removed cleanly.
+    func putBackFromSetAside(_ conversation: Conversation) {
+        guard isSetUp(.setAside) else { return }
+        let path = folderPath(.setAside)
+        if conversation.messageIDs.allSatisfy({ $0.mailbox == path }) {
+            move([conversation], to: .inbox)
+            return
+        }
+        let messageIDs = Set(conversation.messages.compactMap(\.messageID))
+        let setAsideIDs = mailbox(path).state.messages
+            .filter { $0.messageID.map(messageIDs.contains) == true }
+            .map(\.id)
+        if !setAsideIDs.isEmpty {
+            deliver(setAsideIDs, to: directory.inbox)
+        } else {
+            move([conversation], to: .inbox)
+        }
     }
 
     /// The person's own folders and labels, without the ones kept for the app's use.
@@ -506,7 +547,11 @@ final class Workspace {
     /// Whether moving these conversations there would change anything: the account
     /// has such a mailbox, or the app can make it, and some of the mail is elsewhere.
     func canMove(_ conversations: [Conversation], to target: MoveTarget) -> Bool {
-        if case .appFolder(let folder) = target, !isSetUp(folder) { return !conversations.isEmpty }
+        guard !conversations.isEmpty else { return false }
+        if case .appFolder(let folder) = target {
+            if !isSetUp(folder) { return true }
+            return conversations.contains { !isInAppFolder(folder, $0) }
+        }
         guard let destination = path(for: target) else { return false }
         return conversations.contains { $0.messageIDs.contains { $0.mailbox != destination } }
     }
@@ -531,10 +576,27 @@ final class Workspace {
     /// Moves messages into a mailbox that exists. Once the server has said they
     /// went, the move is on offer to be taken back.
     private func deliver(_ ids: [MessageSummary.ID], to destination: String) {
-        let leaving = ids.filter { $0.mailbox != destination }
+        let allMail = directory.path(for: .all)
+        let inboxByMessageID: [String: MessageSummary.ID] = if destination != directory.inbox {
+            Dictionary(
+                inbox.state.messages.compactMap { msg in msg.messageID.map { ($0, msg.id) } },
+                uniquingKeysWith: { first, _ in first }
+            )
+        } else {
+            [:]
+        }
+        // When acting on a Search result from All Mail that is also in Inbox, move the
+        // Inbox copy so servers that restrict moves from All Mail succeed and Undo works.
+        let resolved = ids.map { id -> MessageSummary.ID in
+            guard id.mailbox == allMail,
+                  let messageID = summary(of: id)?.messageID,
+                  let inboxID = inboxByMessageID[messageID]
+            else { return id }
+            return inboxID
+        }
+        let leaving = resolved.filter { $0.mailbox != destination }
         guard !leaving.isEmpty else { return }
         // Noted before the move, which takes the messages off the lists they are read from.
-        let allMail = directory.path(for: .all)
         let moved = leaving.map { id in
             // What a search finds under All Mail is in another mailbox as well, on
             // the servers that have one. Moved back to All Mail it would not be
@@ -839,8 +901,208 @@ final class Workspace {
     }
 
     /// Mail has been moved into a mailbox, so any list of it is out of date.
+    /// App folders (Reply Later / Set Aside) are created and refreshed even if never
+    /// opened yet so sidebar badges, the Set Aside pile, and `heldForLater` stay live.
     private func mailArrived(in path: String) {
-        mailboxes[path]?.send(.refreshRequested)
+        if appFolderPaths.contains(path) {
+            mailbox(path).send(.refreshRequested)
+        } else {
+            mailboxes[path]?.send(.refreshRequested)
+        }
+    }
+
+    // MARK: Printing & Exporting
+
+    /// Prints one message or an entire thread from an already-loaded `ThreadFeature.Loaded`,
+    /// preserving any images the reader chose to reveal and fetching shared images for folded
+    /// messages so the full thread prints cleanly.
+    func printLoadedThread(_ loaded: ThreadFeature.Loaded, subject: String, scope: MailExport.PrintScope) {
+        let targets: [FullMessage]
+        switch scope {
+        case .entireThread:
+            targets = loaded.messages
+        case .singleMessage(let id):
+            targets = loaded.messages.filter { $0.id == id }
+        }
+        guard !targets.isEmpty else {
+            exportProblem = ExportProblem(title: "Couldn’t Print", message: "The message isn’t available to print.")
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            let prepared = await self.preparePrintMessages(targets, from: loaded)
+            let document = MailPrintDocument.render(subject: subject, messages: prepared)
+            MailPrintController.shared.printDocument(document) { [weak self] message in
+                self?.exportProblem = ExportProblem(title: "Couldn’t Print", message: message)
+            }
+        }
+    }
+
+    /// Prints a conversation even if its thread view is not open, reusing any cached feed
+    /// thread or fetching the required messages from the server on demand.
+    func printConversation(_ conversation: Conversation, scope: MailExport.PrintScope) {
+        if case .loaded(let loaded) = feedThreads[ThreadRef(conversation)]?.state.content {
+            printLoadedThread(loaded, subject: conversation.subject, scope: scope)
+            return
+        }
+
+        let ids: [MessageSummary.ID]
+        switch scope {
+        case .entireThread:
+            ids = conversation.messageIDs
+        case .singleMessage(let id):
+            ids = [id]
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do throws(MailError) {
+                let fetched = try await self.service.messages(ids)
+                let loaded = ThreadFeature.Loaded(messages: fetched)
+                self.printLoadedThread(loaded, subject: conversation.subject, scope: scope)
+            } catch {
+                self.exportProblem = ExportProblem(title: "Couldn’t Print", message: error.userMessage)
+            }
+        }
+    }
+
+    /// Saves one loaded message's raw RFC 5322 source as an `.eml` file.
+    func downloadOriginal(_ message: FullMessage) {
+        let item = MailFileExporter.ExportItem(
+            filename: MailExport.emlFilename(for: message.summary),
+            data: message.raw
+        )
+        MailFileExporter.saveOriginal(item) { [weak self] message in
+            self?.exportProblem = ExportProblem(title: "Couldn’t Save Original Email", message: message)
+        }
+    }
+
+    /// Saves one message's raw `.eml` source, fetching it on demand if not already loaded.
+    func downloadOriginal(messageID: MessageSummary.ID, in conversation: Conversation, loaded: ThreadFeature.Loaded? = nil) {
+        if let existing = loaded?.messages.first(where: { $0.id == messageID }) {
+            downloadOriginal(existing)
+            return
+        }
+        if case .loaded(let cached) = feedThreads[ThreadRef(conversation)]?.state.content,
+           let existing = cached.messages.first(where: { $0.id == messageID }) {
+            downloadOriginal(existing)
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do throws(MailError) {
+                let fetched = try await self.service.messages([messageID])
+                guard let message = fetched.first else {
+                    self.exportProblem = ExportProblem(
+                        title: "Couldn’t Save Original Email",
+                        message: "The message could not be retrieved from the server."
+                    )
+                    return
+                }
+                self.downloadOriginal(message)
+            } catch {
+                self.exportProblem = ExportProblem(title: "Couldn’t Save Original Email", message: error.userMessage)
+            }
+        }
+    }
+
+    /// Saves every message in a conversation as numbered `.eml` files in chronological order.
+    func downloadAllOriginals(for conversation: Conversation, loaded: ThreadFeature.Loaded? = nil) {
+        let readyMessages: [FullMessage]?
+        if let loaded, !loaded.messages.isEmpty {
+            readyMessages = loaded.messages
+        } else if case .loaded(let cached) = feedThreads[ThreadRef(conversation)]?.state.content, !cached.messages.isEmpty {
+            readyMessages = cached.messages
+        } else {
+            readyMessages = nil
+        }
+
+        if let readyMessages {
+            exportAllOriginals(readyMessages)
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do throws(MailError) {
+                let fetched = try await self.service.messages(conversation.messageIDs)
+                self.exportAllOriginals(fetched)
+            } catch {
+                self.exportProblem = ExportProblem(title: "Couldn’t Save Original Emails", message: error.userMessage)
+            }
+        }
+    }
+
+    private func exportAllOriginals(_ messages: [FullMessage]) {
+        let items = messages.enumerated().map { index, message in
+            MailFileExporter.ExportItem(
+                filename: MailExport.numberedEmlFilename(index: index, total: messages.count, for: message.summary),
+                data: message.raw
+            )
+        }
+        MailFileExporter.saveMultipleOriginals(items) { [weak self] message in
+            self?.exportProblem = ExportProblem(title: "Couldn’t Save Original Emails", message: message)
+        }
+    }
+
+    private func preparePrintMessages(_ targets: [FullMessage], from loaded: ThreadFeature.Loaded) async -> [MailPrintMessage] {
+        var prepared: [MailPrintMessage] = []
+        prepared.reserveCapacity(targets.count)
+        for message in targets {
+            let shownAsSent = loaded.shownAsSent.contains(message.id)
+            if shownAsSent {
+                prepared.append(MailPrintMessage(
+                    summary: message.summary,
+                    bodyHTML: message.html,
+                    attachments: message.attachments,
+                    isShownAsSent: true
+                ))
+            } else {
+                let body = loaded.bodies[message.id] ?? MailBodyProtector.protect(message.html)
+                let images = await fetchSharedImages(for: body, existing: loaded.images(in: message.id))
+                prepared.append(MailPrintMessage(
+                    summary: message.summary,
+                    bodyHTML: body.htmlForPrinting(loadedImages: images),
+                    attachments: message.attachments,
+                    isShownAsSent: false
+                ))
+            }
+        }
+        return prepared
+    }
+
+    /// Returns already-loaded images plus any un-fetched shared (`looksShared`) images so
+    /// folded messages in a printed thread include their non-tracking graphics without
+    /// ever touching private/tracked remote images.
+    private func fetchSharedImages(for body: ProtectedBody, existing: [Int: ImageLoad]) async -> [Int: RemoteImage] {
+        var resolved: [Int: RemoteImage] = [:]
+        for (index, state) in existing {
+            if case .loaded(let image) = state {
+                resolved[index] = image
+            }
+        }
+
+        let toFetch: [(Int, URL)] = body.images.enumerated().compactMap { index, held in
+            guard held.looksShared, resolved[index] == nil else { return nil }
+            return (index, held.url)
+        }
+        guard !toFetch.isEmpty else { return resolved }
+
+        let loader = imageLoader
+        await withTaskGroup(of: (Int, RemoteImage?).self) { group in
+            for (index, url) in toFetch {
+                group.addTask {
+                    let fetched = try? await loader.image(at: url)
+                    return (index, fetched)
+                }
+            }
+            for await (index, image) in group {
+                if let image { resolved[index] = image }
+            }
+        }
+        return resolved
     }
 
     // MARK: Problems saving

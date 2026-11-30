@@ -240,9 +240,15 @@ actor IMAPSession {
             try await run([.text("UID MOVE \(set) "), .string(mailbox)])
         } else {
             // The pre-MOVE way: copy, then remove the originals.
-            try await run([.text("UID COPY \(set) "), .string(mailbox)])
+            try await copy(uids, to: mailbox)
             try await delete(uids)
         }
+    }
+
+    /// Copies messages into another mailbox without removing them from the source.
+    func copy(_ uids: [UInt32], to mailbox: String) async throws(MailError) {
+        guard !uids.isEmpty else { return }
+        try await run([.text("UID COPY \(Self.sequenceSet(uids)) "), .string(mailbox)])
     }
 
     /// Removes messages from the selected mailbox: marks them deleted, then purges
