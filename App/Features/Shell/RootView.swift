@@ -5,6 +5,7 @@ import SwiftUI
 /// full-window onboarding when none exist, and a modal Add Account sheet.
 struct RootView: View {
     let services: AppServices
+    @State private var offlineSetAsideAccount: MailAccount?
 
     private var activeSlot: AccountSlot? { services.activeSlot }
 
@@ -27,13 +28,18 @@ struct RootView: View {
         }
         // Coming back to the app refreshes and syncs every connected account.
         .onReceive(NotificationCenter.default.publisher(for: .appBecameActive)) { _ in
+            #if os(iOS)
+            BackgroundSyncManager.shared.handleBecameActive()
+            #endif
             services.cameToTheFront()
         }
-        .announcesNewMail(
-            unseen: services.totalUnseenMeboxCount,
-            byAccount: services.unseenToAnnounceByAccount,
-            accountEmails: Dictionary(uniqueKeysWithValues: services.slots.map { ($0.id, $0.account.sender.address) })
-        )
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: .appEnteredBackground)) { _ in
+            BackgroundSyncManager.shared.handleEnterBackground(services: services)
+        }
+        #endif
+        .announcesNewMail(services: services)
+        .publishesWidgetSnapshot(services: services)
         .sheet(isPresented: Binding(
             get: { services.addingSession != nil },
             set: { if !$0 { services.dismissAddingAccount() } }
@@ -42,6 +48,33 @@ struct RootView: View {
                 AddAccountSheet(store: adding, services: services)
             }
         }
+        #if os(macOS)
+        .sheet(item: $offlineSetAsideAccount) { account in
+            offlineSetAsideModal(for: account)
+                .frame(minWidth: 820, idealWidth: 980, minHeight: 560, idealHeight: 680)
+        }
+        #else
+        .fullScreenCover(item: $offlineSetAsideAccount) { account in
+            offlineSetAsideModal(for: account)
+        }
+        #endif
+    }
+
+    private func offlineSetAsideModal(for account: MailAccount) -> some View {
+        OfflineSetAsideView(
+            account: account,
+            store: services.offlineSetAsideStore(for: account),
+            onReconnect: {
+                let targetID = account.id
+                offlineSetAsideAccount = nil
+                if let slot = services.slot(for: targetID) {
+                    slot.session.send(.retryRequested)
+                }
+            },
+            onClose: {
+                offlineSetAsideAccount = nil
+            }
+        )
     }
 
     @ViewBuilder
@@ -69,26 +102,82 @@ struct RootView: View {
                     .controlSize(.regular)
                 }
             }
-        case .connecting(let account, _):
+        case .protonChallenging(let account, _, let challenge, let problem):
             statusScreen(slot: slot) {
-                WaitingIndicator(label: "Connecting to \(account.imap.host)…")
+                ProtonChallengeView(
+                    account: account,
+                    challenge: challenge,
+                    problem: problem,
+                    isSubmitting: false,
+                    onSubmit2FA: { slot.session.send(.proton2FASubmitted(code: $0)) },
+                    onSubmitMailboxPassword: { slot.session.send(.protonMailboxPasswordSubmitted(password: $0)) },
+                    onCompleteHumanVerification: { token, method in
+                        slot.session.send(.protonHumanVerificationCompleted(token: token, method: method))
+                    },
+                    onCancel: { slot.session.send(.protonChallengeCancelled) }
+                )
+            }
+        case .protonSubmittingChallenge(let account, _, let challenge):
+            statusScreen(slot: slot) {
+                ProtonChallengeView(
+                    account: account,
+                    challenge: challenge,
+                    problem: nil,
+                    isSubmitting: true,
+                    onSubmit2FA: { _ in },
+                    onSubmitMailboxPassword: { _ in },
+                    onCompleteHumanVerification: { _, _ in },
+                    onCancel: { slot.session.send(.protonChallengeCancelled) }
+                )
+            }
+        case .connecting(let account, _):
+            let savedOfflineCount = services.offlineSetAsideCount(for: account)
+            statusScreen(slot: slot) {
+                VStack(spacing: 16) {
+                    WaitingIndicator(label: Self.connectingLabel(for: account))
+                    if savedOfflineCount > 0 {
+                        Button {
+                            offlineSetAsideAccount = account
+                        } label: {
+                            Label(Self.offlineSetAsideButtonLabel(count: savedOfflineCount), systemImage: "pin.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(HeydayTheme.coral)
+                    }
+                }
             }
         case .unavailable(let account, let error):
+            let savedOfflineCount = services.offlineSetAsideCount(for: account)
             statusScreen(slot: slot) {
                 ContentUnavailableView {
                     Label("Can’t Connect", systemImage: "wifi.exclamationmark")
                 } description: {
                     Text(error.userMessage)
-                    Text("\(account.sender.address) on \(account.imap.host):\(String(account.imap.port))")
+                    Text(Self.accountTargetSummary(for: account))
                 } actions: {
-                    if account.authMethod.isOAuth2, error.kind == .loginRefused {
+                    if savedOfflineCount > 0 {
+                        Button {
+                            offlineSetAsideAccount = account
+                        } label: {
+                            Label(Self.offlineSetAsideButtonLabel(count: savedOfflineCount), systemImage: "pin.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(HeydayTheme.coral)
+                    }
+                    let canReauthorize = account.authMethod.isOAuth2 || account.authMethod.isProtonNative
+                    if canReauthorize, error.kind == .loginRefused {
                         Button("Sign In Again") { slot.session.send(.reauthorizeRequested) }
                             .buttonStyle(.borderedProminent)
                         Button("Try Again") { slot.session.send(.retryRequested) }
+                    } else if savedOfflineCount > 0 {
+                        Button("Try Again") { slot.session.send(.retryRequested) }
+                        if canReauthorize {
+                            Button("Sign In Again") { slot.session.send(.reauthorizeRequested) }
+                        }
                     } else {
                         Button("Try Again") { slot.session.send(.retryRequested) }
                             .buttonStyle(.borderedProminent)
-                        if account.authMethod.isOAuth2 {
+                        if canReauthorize {
                             Button("Sign In Again") { slot.session.send(.reauthorizeRequested) }
                         }
                     }
@@ -148,6 +237,24 @@ struct RootView: View {
         return "Finish signing in to \(providerName) in your browser…"
     }
 
+    static func connectingLabel(for account: MailAccount) -> String {
+        if account.authMethod.isProtonNative {
+            return "Signing in to Proton Mail…"
+        }
+        return "Connecting to \(account.imap.host)…"
+    }
+
+    static func accountTargetSummary(for account: MailAccount) -> String {
+        if account.authMethod.isProtonNative {
+            return "\(account.sender.address) · Proton Mail (Direct)"
+        }
+        return "\(account.sender.address) on \(account.imap.host):\(String(account.imap.port))"
+    }
+
+    static func offlineSetAsideButtonLabel(count: Int) -> String {
+        "Open Set Aside Offline (\(count))"
+    }
+
     private var stage: String {
         guard services.hasRestored else { return "restoring" }
         guard let slot = activeSlot else { return "onboarding" }
@@ -155,6 +262,7 @@ struct RootView: View {
         case .restoring: "restoring"
         case .settingUp: "setup"
         case .authorizing: "authorizing"
+        case .protonChallenging, .protonSubmittingChallenge: "protonChallenge"
         case .connecting: "connecting"
         case .unavailable: "unavailable"
         case .ready: slot.workspace == nil ? "opening" : "ready"
@@ -216,8 +324,32 @@ private struct AccountSetupFlowView: View {
                     }
                     .controlSize(.regular)
                 }
+            case .protonChallenging(let account, _, let challenge, let problem):
+                ProtonChallengeView(
+                    account: account,
+                    challenge: challenge,
+                    problem: problem,
+                    isSubmitting: false,
+                    onSubmit2FA: { store.send(.proton2FASubmitted(code: $0)) },
+                    onSubmitMailboxPassword: { store.send(.protonMailboxPasswordSubmitted(password: $0)) },
+                    onCompleteHumanVerification: { token, method in
+                        store.send(.protonHumanVerificationCompleted(token: token, method: method))
+                    },
+                    onCancel: { store.send(.protonChallengeCancelled) }
+                )
+            case .protonSubmittingChallenge(let account, _, let challenge):
+                ProtonChallengeView(
+                    account: account,
+                    challenge: challenge,
+                    problem: nil,
+                    isSubmitting: true,
+                    onSubmit2FA: { _ in },
+                    onSubmitMailboxPassword: { _ in },
+                    onCompleteHumanVerification: { _, _ in },
+                    onCancel: { store.send(.protonChallengeCancelled) }
+                )
             case .connecting(let account, _):
-                WaitingIndicator(label: "Connecting to \(account.imap.host)…")
+                WaitingIndicator(label: RootView.connectingLabel(for: account))
             case .unavailable(_, let error):
                 ContentUnavailableView("Can’t Connect", systemImage: "wifi.exclamationmark", description: Text(error.userMessage))
             case .ready(let account, let directory):

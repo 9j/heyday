@@ -20,21 +20,33 @@ struct KeychainItem: Sendable {
     }
 
     func read() throws(StorageError) -> String? {
-        var query = query
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var readQuery = query
+        readQuery[kSecReturnData as String] = true
+        readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let status = SecItemCopyMatching(readQuery as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = item as? Data else {
             throw StorageError("Could not read the \(noun) from the keychain (\(Self.describe(status))).")
         }
+        #if os(iOS)
+        // Silently upgrade legacy WhenUnlocked items while unlocked so background mail
+        // refresh can read saved credentials even when the phone is locked.
+        _ = SecItemUpdate(
+            query as CFDictionary,
+            [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock] as CFDictionary
+        )
+        #endif
         return String(decoding: data, as: UTF8.self)
     }
 
     func save(_ secret: String) throws(StorageError) {
         let data = Data(secret.utf8)
-        let update = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        var updateAttributes: [String: Any] = [kSecValueData as String: data]
+        #if os(iOS)
+        updateAttributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        #endif
+        let update = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
         if update == errSecSuccess { return }
         guard update == errSecItemNotFound else {
             throw StorageError("Could not update the \(noun) in the keychain (\(Self.describe(update))).")
@@ -42,6 +54,9 @@ struct KeychainItem: Sendable {
         var item = query
         item[kSecValueData as String] = data
         item[kSecAttrLabel as String] = label
+        #if os(iOS)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        #endif
         let add = SecItemAdd(item as CFDictionary, nil)
         guard add == errSecSuccess else {
             throw StorageError("Could not save the \(noun) to the keychain (\(Self.describe(add))).")

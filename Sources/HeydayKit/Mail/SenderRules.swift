@@ -62,6 +62,17 @@ public struct WaitingSender: Identifiable, Equatable, Sendable {
 
     public var id: String { sender.key }
     public var latest: Conversation { conversations[0] }
+
+    /// Compact summary of waiting senders for the Mebox Screener prompt
+    /// (e.g. `"Alice"`, `"Alice, Bob"`, `"Alice, Bob + 2 more"`).
+    public static func senderListSummary(for waiting: [WaitingSender], maxNamed: Int = 2) -> String {
+        let names = waiting.map(\.sender.displayName)
+        guard !names.isEmpty else { return "" }
+        let limit = max(1, maxNamed)
+        let shown = names.prefix(limit).joined(separator: ", ")
+        let remaining = names.count - min(names.count, limit)
+        return remaining > 0 ? "\(shown) + \(remaining) more" : shown
+    }
 }
 
 /// HEY's Screener: one decision per sender, applied to everything they send. IMAP

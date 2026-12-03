@@ -13,6 +13,8 @@ public enum MailAction: Equatable, Sendable {
     case senderDecided(EmailAddress, SenderDecision, previously: SenderDecision?, markedRead: [MessageSummary.ID])
     /// A conversation's Bubble Up schedule was set, changed, or dismissed.
     case bubbleUpChanged(Conversation.ID, subject: String, BubbleUp?, previously: BubbleUp?)
+    /// An outgoing email or reply was delivered. Cannot be taken back.
+    case sent(recipientSummary: String)
 
     /// Whether everything needed to take it back is known. Moved mail is found
     /// again by its Message-ID, and the odd message has none.
@@ -20,6 +22,7 @@ public enum MailAction: Equatable, Sendable {
         switch self {
         case .moved(let messages, _): !messages.isEmpty && messages.allSatisfy { $0.messageID != nil }
         case .senderDecided, .bubbleUpChanged: true
+        case .sent: false
         }
     }
 }

@@ -97,25 +97,33 @@ public struct MailProviderPreset: Equatable, Hashable, Sendable, Identifiable {
         case passwordOrOAuth2(OAuth2ProviderID, recommendedOAuth: Bool)
         /// Requires OAuth 2.0 (for example Microsoft consumer/M365 accounts where Basic Auth is retired).
         case oauth2Only(OAuth2ProviderID)
+        /// Connects directly to Proton Mail's end-to-end encrypted API (no IMAP/SMTP Bridge required).
+        case protonNative
 
         public var oauthProvider: OAuth2ProviderID? {
             switch self {
-            case .passwordOnly: nil
+            case .passwordOnly, .protonNative: nil
             case .passwordOrOAuth2(let provider, _), .oauth2Only(let provider): provider
             }
         }
 
         public var prefersOAuth2: Bool {
             switch self {
-            case .passwordOnly: false
+            case .passwordOnly, .protonNative: false
             case .passwordOrOAuth2(_, let recommended): recommended
             case .oauth2Only: true
             }
         }
 
         public var allowsPassword: Bool {
-            if case .oauth2Only = self { return false }
-            return true
+            switch self {
+            case .oauth2Only, .protonNative: false
+            case .passwordOnly, .passwordOrOAuth2: true
+            }
+        }
+
+        public var isProtonNative: Bool {
+            self == .protonNative
         }
     }
 
@@ -164,6 +172,17 @@ public struct MailProviderPreset: Equatable, Hashable, Sendable, Identifiable {
 /// Curated presets for major IMAP/SMTP providers so entering an email address
 /// fills servers, ports, security, and auth options without manual lookup.
 public enum MailProviderCatalog {
+    public static let proton = MailProviderPreset(
+        id: "proton",
+        displayName: "Proton Mail",
+        domains: ["proton.me", "protonmail.com", "protonmail.ch", "pm.me"],
+        imap: ServerEndpoint(host: "mail.proton.me", port: 443, security: .tls),
+        smtp: ServerEndpoint(host: "mail.proton.me", port: 443, security: .tls),
+        serverSavesSentMail: true,
+        authSupport: .protonNative,
+        passwordHelp: "Signs in directly to Proton Mail with end-to-end OpenPGP encryption — works on iPhone, iPad, and Mac with no Bridge required."
+    )
+
     public static let icloud = MailProviderPreset(
         id: "icloud",
         displayName: "iCloud Mail",
@@ -244,7 +263,7 @@ public enum MailProviderCatalog {
     )
 
     public static let all: [MailProviderPreset] = [
-        icloud, gmail, outlook, fastmail, naver, yahoo,
+        proton, icloud, gmail, outlook, fastmail, naver, yahoo,
     ]
 
     /// Extracts the normalized domain from an email address, or nil if incomplete.

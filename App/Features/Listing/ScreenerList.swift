@@ -13,6 +13,9 @@ struct ScreenerList<Footer: View>: View {
         List(selection: workspace.listSelection) {
             ForEach(waiting) { entry in
                 ScreenerRow(entry: entry) { workspace.decide($0, for: entry.sender) }
+                    .draggable(workspace.dragPayload(for: entry.conversations)) {
+                        ConversationDragPreview(conversations: entry.conversations)
+                    }
                     // The detail column shows the sender's newest conversation.
                     .tag(entry.latest.id)
                     .contextMenu { DeliveryChoices(sender: entry.sender, workspace: workspace) }
@@ -92,6 +95,102 @@ private struct ScreenerRow: View {
         let subject = entry.latest.subject.isEmpty ? "(No Subject)" : entry.latest.subject
         let others = entry.conversations.count - 1
         return others > 0 ? "\(subject) + \(others) more" : subject
+    }
+}
+
+/// Pinned at the top of Mebox whenever one or more senders are waiting in The Screener,
+/// inviting the reader to check and screen them with a single click or tap.
+struct MeboxScreenerPrompt: View {
+    let waitingSenders: [WaitingSender]
+    let onOpenScreener: () -> Void
+
+    @State private var isHovering = false
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 12, style: .continuous) }
+    private var senderSummary: String { WaitingSender.senderListSummary(for: waitingSenders) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button(action: onOpenScreener) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(HeydayTheme.sun.opacity(isHovering ? 0.24 : 0.16))
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(HeydayTheme.sun.opacity(isHovering ? 0.55 : 0.34), lineWidth: 0.75)
+                            )
+                        Image(systemName: "hand.thumbsup.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HeydayTheme.sun)
+                    }
+                    .frame(width: 28, height: 28)
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text("Check The Screener")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(String(waitingSenders.count))
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(HeydayTheme.coral)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(HeydayTheme.sun.opacity(0.20), in: Capsule())
+                                .contentTransition(.numericText())
+                        }
+                        Text(senderSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if waitingSenders.count > 1 {
+                        avatarCluster
+                    }
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    shape.fill(HeydayTheme.sun.opacity(isHovering ? 0.14 : 0.09))
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        HeydayTheme.sun.opacity(isHovering ? 0.45 : 0.28),
+                        lineWidth: 1
+                    )
+                )
+                .contentShape(shape)
+            }
+            .buttonStyle(.pressable)
+            .onHover { isHovering = $0 }
+            .motion(Motion.response, value: isHovering)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .help("Open The Screener to review \(waitingSenders.count) waiting \(waitingSenders.count == 1 ? "sender" : "senders")")
+            .accessibilityLabel("Check The Screener, \(waitingSenders.count) waiting \(waitingSenders.count == 1 ? "sender" : "senders"): \(senderSummary)")
+
+            Divider()
+        }
+        .background(.bar)
+    }
+
+    private var avatarCluster: some View {
+        HStack(spacing: -7) {
+            ForEach(waitingSenders.prefix(2)) { entry in
+                AvatarView(address: entry.sender, size: 22)
+                    .overlay(Circle().strokeBorder(Color.textBackground, lineWidth: 1.5))
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 

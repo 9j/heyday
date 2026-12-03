@@ -79,6 +79,7 @@ struct ConversationList<Footer: View>: View {
         .listStyle(.plain)
         // A title or a note is a line of text, and takes a line's height.
         .environment(\.defaultMinListRowHeight, 1)
+        .sensoryFeedback(.selection, trigger: workspace.navigation.state.batchSelection)
         #endif
         // Rows that come, go or change section travel to where they belong.
         .motion(Motion.layout, value: rowIDs)
@@ -110,42 +111,93 @@ struct ConversationList<Footer: View>: View {
 
     private func rows(_ conversations: [Conversation], hidesLastBottomSeparator: Bool) -> some View {
         let lastID = hidesLastBottomSeparator ? conversations.last?.id : nil
+        let isBatchSelecting = workspace.isBatchSelecting
         return ForEach(conversations) { conversation in
-            ConversationRow(
+            let dragged = workspace.dragConversations(startingFrom: conversation)
+            let isBatchSelected = workspace.isBatchSelected(conversation)
+            rowView(
                 conversation: conversation,
-                showsRecipient: showsRecipient,
-                showsUnreadIndicator: showsUnreadIndicator,
-                isBubbledUp: workspace.isBubbledUp(conversation),
-                scheduledBubbleUp: workspace.scheduledBubbleUp(for: conversation),
-                onDismissBubbleUp: { workspace.dismissBubbleUp(for: conversation) },
-                quickActions: QuickAction.all(for: conversation, in: workspace)
+                dragged: dragged,
+                isBatchSelecting: isBatchSelecting,
+                isBatchSelected: isBatchSelected,
+                hidesBottomSeparator: conversation.id == lastID
             )
-            .listRowSeparator(conversation.id == lastID ? .hidden : .automatic, edges: .bottom)
+        }
+    }
+
+    @ViewBuilder
+    private func rowView(
+        conversation: Conversation,
+        dragged: [Conversation],
+        isBatchSelecting: Bool,
+        isBatchSelected: Bool,
+        hidesBottomSeparator: Bool
+    ) -> some View {
+        #if os(macOS)
+        let row = ConversationRow(
+            conversation: conversation,
+            showsRecipient: showsRecipient,
+            showsUnreadIndicator: showsUnreadIndicator,
+            isBubbledUp: workspace.isBubbledUp(conversation),
+            scheduledBubbleUp: workspace.scheduledBubbleUp(for: conversation),
+            onDismissBubbleUp: { workspace.dismissBubbleUp(for: conversation) },
+            quickActions: QuickAction.all(for: conversation, in: workspace)
+        )
+        #else
+        let row = ConversationRow(
+            conversation: conversation,
+            showsRecipient: showsRecipient,
+            showsUnreadIndicator: showsUnreadIndicator,
+            isBubbledUp: workspace.isBubbledUp(conversation),
+            scheduledBubbleUp: workspace.scheduledBubbleUp(for: conversation),
+            onDismissBubbleUp: { workspace.dismissBubbleUp(for: conversation) },
+            quickActions: [],
+            isBatchSelecting: isBatchSelecting,
+            isBatchSelected: isBatchSelected,
+            onToggleBatchSelect: { workspace.toggleBatchSelection(conversation) }
+        )
+        #endif
+
+        row
+            .draggable(workspace.dragPayload(for: dragged)) {
+                ConversationDragPreview(conversations: dragged)
+            }
+            .listRowSeparator(hidesBottomSeparator ? .hidden : .automatic, edges: .bottom)
+            #if !os(macOS)
+            .selectionDisabled(isBatchSelecting)
+            .listRowBackground(isBatchSelected ? HeydayTheme.rose.opacity(0.09) : nil)
+            .mobileBatchRowTap(enabled: isBatchSelecting) {
+                workspace.toggleBatchSelection(conversation)
+            }
+            #endif
             .swipeActions(edge: .trailing) {
-                if workspace.canMove([conversation], to: .role(.archive)) {
-                    Button("Archive", systemImage: "archivebox") { workspace.move([conversation], to: .role(.archive)) }
-                        .tint(HeydayTheme.violet)
-                }
-                if workspace.canMove([conversation], to: .role(.trash)) {
-                    Button("Trash", systemImage: "trash") { workspace.move([conversation], to: .role(.trash)) }
-                        .tint(.red)
+                if !isBatchSelecting {
+                    if workspace.canMove([conversation], to: .role(.archive)) {
+                        Button("Archive", systemImage: "archivebox") { workspace.move([conversation], to: .role(.archive)) }
+                            .tint(HeydayTheme.violet)
+                    }
+                    if workspace.canMove([conversation], to: .role(.trash)) {
+                        Button("Trash", systemImage: "trash") { workspace.move([conversation], to: .role(.trash)) }
+                            .tint(.red)
+                    }
                 }
             }
             .swipeActions(edge: .leading) {
-                Button(conversation.isSeen ? "Unseen" : "Seen", systemImage: conversation.isSeen ? "envelope.badge" : "envelope.open") {
-                    workspace.setSeen(!conversation.isSeen, [conversation])
-                }
-                .tint(HeydayTheme.rose)
-                if workspace.canMove([conversation], to: .appFolder(.replyLater)) {
-                    Button("Reply Later", systemImage: "clock") { workspace.move([conversation], to: .appFolder(.replyLater)) }
-                        .tint(HeydayTheme.coral)
-                }
-                if workspace.canMove([conversation], to: .appFolder(.setAside)) {
-                    Button("Set Aside", systemImage: "pin") { workspace.move([conversation], to: .appFolder(.setAside)) }
-                        .tint(HeydayTheme.sun)
+                if !isBatchSelecting {
+                    Button(conversation.isSeen ? "Unseen" : "Seen", systemImage: conversation.isSeen ? "envelope.badge" : "envelope.open") {
+                        workspace.setSeen(!conversation.isSeen, [conversation])
+                    }
+                    .tint(HeydayTheme.rose)
+                    if workspace.canMove([conversation], to: .appFolder(.replyLater)) {
+                        Button("Reply Later", systemImage: "clock") { workspace.move([conversation], to: .appFolder(.replyLater)) }
+                            .tint(HeydayTheme.coral)
+                    }
+                    if workspace.canMove([conversation], to: .appFolder(.setAside)) {
+                        Button("Set Aside", systemImage: "pin") { workspace.move([conversation], to: .appFolder(.setAside)) }
+                            .tint(HeydayTheme.sun)
+                    }
                 }
             }
-        }
     }
 }
 
@@ -265,12 +317,16 @@ extension Workspace {
     }
     #else
     /// The middle column's selection, for a `List` to read and write. On iPhone
-    /// and iPad a tap opens one conversation: a list there only takes several rows
-    /// in its editing mode, and would open nothing on a tap.
+    /// and iPad a tap opens one conversation; while mobile batch-selection is active
+    /// (entered by tapping a row's avatar), list selection stays nil so taps toggle
+    /// checkmarks instead of pushing a detail view.
     var listSelection: Binding<Conversation.ID?> {
         Binding(
-            get: { self.navigation.state.selection.first },
-            set: { self.navigation.send(.selectionChanged($0.map { [$0] } ?? [])) }
+            get: { self.navigation.state.isBatchSelecting ? nil : self.navigation.state.selection.first },
+            set: { id in
+                guard !self.navigation.state.isBatchSelecting else { return }
+                self.navigation.send(.selectionChanged(id.map { [$0] } ?? []))
+            }
         )
     }
     #endif
@@ -334,6 +390,11 @@ struct ConversationRow: View {
     var scheduledBubbleUp: BubbleUp? = nil
     var onDismissBubbleUp: (() -> Void)? = nil
     var quickActions: [QuickAction] = []
+    /// Mobile batch-selection state: tapping the avatar enters batch mode and flips
+    /// the avatar into a checkmark without opening the thread.
+    var isBatchSelecting = false
+    var isBatchSelected = false
+    var onToggleBatchSelect: (() -> Void)? = nil
 
     @State private var isUnderPointer = false
     @ScaledMetric(relativeTo: .body) private var avatarSize = Self.avatarBaseSize
@@ -351,16 +412,7 @@ struct ConversationRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            if showsUnreadIndicator {
-                Circle()
-                    .fill(.tint)
-                    .frame(width: 8, height: 8)
-                    .scaleEffect(isUnread ? 1 : 0.4)
-                    .opacity(isUnread ? 1 : 0)
-                    .frame(height: avatarSize)
-                    .accessibilityHidden(true)
-            }
-            AvatarView(address: correspondent, size: avatarSize)
+            leadingProfileControl
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(who)
@@ -427,8 +479,9 @@ struct ConversationRow: View {
         }
         .padding(.vertical, 4)
         .motion(Motion.response, value: isUnread)
-        .accessibilityElement(children: .combine)
-        .accessibilityValue(isUnread ? "Unread" : "")
+        .accessibilityElement(children: isBatchSelecting || onToggleBatchSelect == nil ? .combine : .contain)
+        .accessibilityValue(isBatchSelected ? "Selected" : (isUnread ? "Unread" : ""))
+        .accessibilityAddTraits(isBatchSelected ? .isSelected : [])
         .accessibilityAction(named: isBubbledUp ? "Dismiss Bubble Up" : "") {
             if isBubbledUp { onDismissBubbleUp?() }
         }
@@ -441,6 +494,74 @@ struct ConversationRow: View {
         }
         .onHover { isUnderPointer = $0 }
         .motion(Motion.response, value: showsQuickActions)
+    }
+
+    @ViewBuilder
+    private var leadingProfileControl: some View {
+        let visual = HStack(spacing: 8) {
+            if showsUnreadIndicator {
+                Circle()
+                    .fill(.tint)
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(isUnread ? 1 : 0.4)
+                    .opacity(isUnread ? 1 : 0)
+                    .frame(height: avatarSize)
+                    .accessibilityHidden(true)
+            }
+            avatarBadge
+        }
+
+        #if os(macOS)
+        visual
+        #else
+        if let onToggleBatchSelect, !isBatchSelecting {
+            Button(action: onToggleBatchSelect) {
+                visual
+                    .padding(.vertical, 2)
+                    .padding(.trailing, 2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Select \(who)")
+            .accessibilityHint("Starts selecting multiple conversations")
+        } else {
+            visual
+                .padding(.vertical, 2)
+                .padding(.trailing, 2)
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private var avatarBadge: some View {
+        #if os(macOS)
+        AvatarView(address: correspondent, size: avatarSize)
+        #else
+        ZStack {
+            if isBatchSelected {
+                Circle()
+                    .fill(HeydayTheme.rose)
+                    .overlay {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: avatarSize * 0.42, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(width: avatarSize, height: avatarSize)
+                    .transition(.scale(scale: 0.72).combined(with: .opacity))
+            } else {
+                AvatarView(address: correspondent, size: avatarSize)
+                    .overlay {
+                        if isBatchSelecting {
+                            Circle()
+                                .strokeBorder(.secondary.opacity(0.32), lineWidth: 1.5)
+                        }
+                    }
+                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+        }
+        .frame(width: avatarSize, height: avatarSize)
+        .motion(Motion.response, value: isBatchSelected)
+        #endif
     }
 
     private var correspondent: EmailAddress? {
@@ -456,6 +577,23 @@ struct ConversationRow: View {
         return names.isEmpty ? "Unknown Sender" : names.joined(separator: ", ")
     }
 }
+
+#if !os(macOS)
+private extension View {
+    /// Captures whole-row taps only while mobile batch-selection is active so normal
+    /// browsing leaves `List(selection:)` untouched.
+    @ViewBuilder
+    func mobileBatchRowTap(enabled: Bool, action: @escaping () -> Void) -> some View {
+        if enabled {
+            frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: action)
+        } else {
+            self
+        }
+    }
+}
+#endif
 
 /// Clickable Dawn sunrise orb on a row in BUBBLED UP; clicking pops/dismisses it.
 private struct BubbleBadgeButton: View {

@@ -8,6 +8,7 @@ struct SetAsidePile: View {
 
     @State private var isExpanded = false
     @State private var isHovering = false
+    @State private var isDropTargeted = false
 
     private var conversations: [Conversation] { workspace.setAsideConversations }
 
@@ -19,8 +20,8 @@ struct SetAsidePile: View {
                 HStack(spacing: 8) {
                     ZStack {
                         Circle()
-                            .fill(HeydayTheme.sun.opacity(0.16))
-                            .overlay(Circle().strokeBorder(HeydayTheme.sun.opacity(0.30), lineWidth: 0.75))
+                            .fill(HeydayTheme.sun.opacity(isDropTargeted ? 0.28 : 0.16))
+                            .overlay(Circle().strokeBorder(HeydayTheme.sun.opacity(isDropTargeted ? 0.65 : 0.30), lineWidth: 0.75))
                         Image(systemName: "pin.fill")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(HeydayTheme.coral)
@@ -35,8 +36,14 @@ struct SetAsidePile: View {
             }
             .buttonStyle(.plain)
             .onHover { isHovering = $0 }
-            .scaleEffect(isHovering ? 1.02 : 1)
+            .scaleEffect(isDropTargeted ? 1.05 : (isHovering ? 1.02 : 1))
             .motion(Motion.response, value: isHovering)
+            .motion(Motion.response, value: isDropTargeted)
+            .dropDestination(for: ConversationDragPayload.self) { payloads, _ in
+                workspace.performDrop(payloads, onto: .appFolder(.setAside))
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
+            }
             .accessibilityLabel("Set Aside, \(conversations.count) pinned")
             .help("View \(conversations.count) Set Aside \(conversations.count == 1 ? "conversation" : "conversations")")
             .popover(isPresented: $isExpanded, arrowEdge: .bottom) {
@@ -76,7 +83,10 @@ struct SetAsidePile: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
         .background(Color.textBackground, in: cardShape)
-        .overlay(cardShape.strokeBorder(isHovering ? HeydayTheme.rose.opacity(0.40) : Color.primary.opacity(0.12)))
+        .overlay(cardShape.strokeBorder(
+            isDropTargeted ? HeydayTheme.rose : (isHovering ? HeydayTheme.rose.opacity(0.40) : Color.primary.opacity(0.12)),
+            lineWidth: isDropTargeted ? 1.75 : 1
+        ))
         .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
         .background(alignment: .bottom) {
             if count >= 2 {
@@ -148,6 +158,9 @@ private struct SetAsidePilePopover: View {
                                 if conversations.count <= 1 { onClose() }
                             }
                         )
+                        .draggable(workspace.dragPayload(for: [conversation])) {
+                            ConversationDragPreview(conversations: [conversation])
+                        }
                         if conversation.id != conversations.last?.id {
                             Divider()
                                 .padding(.leading, 50)

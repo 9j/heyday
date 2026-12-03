@@ -1,3 +1,4 @@
+import Foundation
 import Observation
 
 /// A feature's state machine: every change to `State` happens in `reduce`, in response
@@ -25,6 +26,9 @@ public typealias EffectRunner<F: Feature> =
 @Observable
 public final class Store<F: Feature> {
     public private(set) var state: F.State
+    /// Monotonically increases whenever `send` processes an event, giving memoized
+    /// derived indexes an O(1) cache key without altering `F.State`'s `Equatable`.
+    public private(set) var revision: UInt64 = 0
 
     private let feature: F
     private let runEffect: EffectRunner<F>
@@ -38,6 +42,7 @@ public final class Store<F: Feature> {
 
     public func send(_ event: F.Event) {
         let effects = feature.reduce(&state, event)
+        revision &+= 1
         guard !effects.isEmpty else { return }
         let runEffect = runEffect
         // Weak, so an effect that outlives its screen cannot keep the store alive.
@@ -49,22 +54,58 @@ public final class Store<F: Feature> {
         }
     }
 
-    /// Returns once the state passes a test: at once if it already does, otherwise
-    /// after the change that makes it so. For a caller that has to wait out
-    /// something it started, as a pull to refresh waits for the reload.
-    ///
-    /// It waits for as long as that takes, so the test must be one that some
-    /// event is sure to satisfy.
+    /// Returns once the state passes a test or the calling task is cancelled: at once if
+    /// the predicate already holds, otherwise after the change that makes it so.
     public func state(where isMet: (F.State) -> Bool) async {
-        while !isMet(state) {
-            await withCheckedContinuation { (changed: CheckedContinuation<Void, Never>) in
-                withObservationTracking {
-                    _ = state
-                } onChange: {
-                    changed.resume()
+        while !isMet(state), !Task.isCancelled {
+            let gate = ResumeOnce()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (changed: CheckedContinuation<Void, Never>) in
+                    gate.install(changed)
+                    if Task.isCancelled {
+                        gate.resume()
+                        return
+                    }
+                    withObservationTracking {
+                        _ = state
+                    } onChange: {
+                        gate.resume()
+                    }
                 }
+            } onCancel: {
+                gate.resume()
             }
         }
+    }
+}
+
+/// Ensures a `CheckedContinuation<Void, Never>` is resumed at most once across
+/// `withObservationTracking`'s `onChange` callback and `withTaskCancellationHandler`.
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var resumed = false
+
+    func install(_ continuation: CheckedContinuation<Void, Never>) {
+        let shouldResumeImmediately: Bool = lock.withLock {
+            if resumed { return true }
+            self.continuation = continuation
+            return false
+        }
+        if shouldResumeImmediately {
+            continuation.resume()
+        }
+    }
+
+    func resume() {
+        let pending: CheckedContinuation<Void, Never>? = lock.withLock {
+            guard !resumed else { return nil }
+            resumed = true
+            let cont = continuation
+            continuation = nil
+            return cont
+        }
+        pending?.resume()
     }
 }
 

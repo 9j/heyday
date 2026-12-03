@@ -66,3 +66,91 @@ public struct URLSessionImageLoader: RemoteImageLoader {
         return RemoteImage(data: data, mimeType: mimeType)
     }
 }
+
+/// Ephemeral, memory-only LRU cache and in-flight request deduplicator for remote images.
+///
+/// Never writes anything to disk (preserving privacy), coalesces simultaneous fetches for
+/// the same image URL across threads and The Feed into a single HTTP request, and caps
+/// memory strictly by total byte size and entry count. Failed loads are never cached.
+public actor CachingImageLoader: RemoteImageLoader {
+    private struct Entry {
+        let image: RemoteImage
+        var lastUsed: UInt64
+    }
+
+    private let upstream: any RemoteImageLoader
+    private let maxBytes: Int
+    private let maxEntries: Int
+    private var entries: [URL: Entry] = [:]
+    private var totalBytes = 0
+    private var clock: UInt64 = 0
+    private var inFlight: [URL: Task<Result<RemoteImage, ImageLoadError>, Never>] = [:]
+
+    public init(
+        upstream: any RemoteImageLoader = URLSessionImageLoader(),
+        maxBytes: Int = 32 * 1024 * 1024,
+        maxEntries: Int = 300
+    ) {
+        self.upstream = upstream
+        self.maxBytes = maxBytes
+        self.maxEntries = maxEntries
+    }
+
+    public func image(at url: URL) async throws(ImageLoadError) -> RemoteImage {
+        if var cached = entries[url] {
+            clock &+= 1
+            cached.lastUsed = clock
+            entries[url] = cached
+            return cached.image
+        }
+
+        let task: Task<Result<RemoteImage, ImageLoadError>, Never>
+        if let existing = inFlight[url] {
+            task = existing
+        } else {
+            let upstream = self.upstream
+            let created = Task<Result<RemoteImage, ImageLoadError>, Never> {
+                do throws(ImageLoadError) {
+                    return .success(try await upstream.image(at: url))
+                } catch {
+                    return .failure(error)
+                }
+            }
+            inFlight[url] = created
+            task = created
+        }
+
+        let result = await task.value
+        if inFlight[url] == task {
+            inFlight[url] = nil
+        }
+        switch result {
+        case .success(let image):
+            store(image, for: url)
+            return image
+        case .failure(let error):
+            throw error
+        }
+    }
+
+    private func store(_ image: RemoteImage, for url: URL) {
+        let size = image.data.count
+        guard size <= maxBytes else { return }
+        if let existing = entries[url] {
+            totalBytes -= existing.image.data.count
+        }
+        clock &+= 1
+        entries[url] = Entry(image: image, lastUsed: clock)
+        totalBytes += size
+        evictIfNeeded()
+    }
+
+    private func evictIfNeeded() {
+        while (totalBytes > maxBytes || entries.count > maxEntries),
+              let oldest = entries.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key {
+            if let removed = entries.removeValue(forKey: oldest) {
+                totalBytes -= removed.image.data.count
+            }
+        }
+    }
+}

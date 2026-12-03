@@ -8,6 +8,9 @@ struct SidebarView: View {
     let workspace: Workspace
     let services: AppServices
 
+    /// The sidebar row currently hovered during an in-app conversation drag.
+    @State private var dropTargetedListing: Listing?
+
     #if !os(macOS)
     @Environment(\.showSettings) private var showSettings
     /// The row shown as chosen. Not simply the list on show: on a phone this
@@ -83,25 +86,64 @@ struct SidebarView: View {
         }
     }
 
-    private func row(_ listing: Listing) -> some View {
+    @ViewBuilder
+    private func row(_ listing: Listing, helpText: String? = nil) -> some View {
         let presentation = ListingPresentation(listing, directory: workspace.directory)
         let semanticTint = HeydayTheme.sidebarTint(for: listing)
-        return Label {
+        let acceptsDrop = MailDropTarget.action(for: listing, directory: workspace.directory) != nil
+        let isDropTarget = dropTargetedListing == listing
+        let base = Label {
             Text(presentation.title)
         } icon: {
             Image(systemName: presentation.symbol)
                 .foregroundStyle(semanticTint ?? .secondary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
         .listItemTint(semanticTint.map { .fixed($0) } ?? .monochrome)
         .badge(workspace.badge(for: listing))
-        .tag(listing)
+
+        if acceptsDrop {
+            base
+                .background {
+                    if isDropTarget {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill((semanticTint ?? HeydayTheme.rose).opacity(0.16))
+                            .padding(.horizontal, -6)
+                            .padding(.vertical, -3)
+                    }
+                }
+                .overlay {
+                    if isDropTarget {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(semanticTint ?? HeydayTheme.rose, lineWidth: 1.5)
+                            .padding(.horizontal, -6)
+                            .padding(.vertical, -3)
+                    }
+                }
+                .motion(Motion.response, value: isDropTarget)
+                .dropDestination(for: ConversationDragPayload.self) { payloads, _ in
+                    workspace.performDrop(payloads, onto: listing)
+                } isTargeted: { targeted in
+                    if targeted {
+                        dropTargetedListing = listing
+                    } else if dropTargetedListing == listing {
+                        dropTargetedListing = nil
+                    }
+                }
+                .optionalHelp(helpText)
+                .tag(listing)
+        } else {
+            base
+                .optionalHelp(helpText)
+                .tag(listing)
+        }
     }
 
     /// A mailbox as the server has it. Two can share a name (a folder and a label,
     /// say), so the tooltip gives the full path.
     private func serverRow(_ mailbox: Mailbox) -> some View {
-        row(.mailbox(path: mailbox.path))
-            .help(mailbox.displayPath)
+        row(.mailbox(path: mailbox.path), helpText: mailbox.displayPath)
     }
 
     private var settledFolderPaths: [String] {
@@ -135,6 +177,17 @@ struct SidebarView: View {
         )
     }
     #endif
+}
+
+private extension View {
+    @ViewBuilder
+    func optionalHelp(_ text: String?) -> some View {
+        if let text, !text.isEmpty {
+            help(text)
+        } else {
+            self
+        }
+    }
 }
 
 /// Compact account switcher pinned to the bottom of the sidebar when 2+ accounts
@@ -303,7 +356,7 @@ private struct AccountSwitcherRow: View {
                     .padding(.vertical, 2)
                     .background(.quaternary, in: Capsule())
             }
-        case .connecting, .restoring, .authorizing:
+        case .connecting, .restoring, .authorizing, .protonChallenging, .protonSubmittingChallenge:
             ProgressView()
                 .controlSize(.small)
         case .unavailable:

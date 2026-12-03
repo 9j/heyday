@@ -78,6 +78,56 @@ enum HTMLTags {
         return String(decoding: output, as: UTF8.self)
     }
 
+    /// Rewrites a document into two outputs in a single scan over the HTML bytes,
+    /// avoiding parsing every start tag and its attributes twice when two variants
+    /// (such as display HTML and quotable HTML) are needed together.
+    static func rewritePair(
+        _ html: String,
+        _ replace: (HTMLTag) -> (first: String?, second: String?)
+    ) -> (first: String, second: String) {
+        let bytes = Array(html.utf8)
+        var firstOut: [UInt8] = []
+        var secondOut: [UInt8] = []
+        firstOut.reserveCapacity(bytes.count)
+        secondOut.reserveCapacity(bytes.count)
+        var firstCopied = 0
+        var secondCopied = 0
+        var index = 0
+
+        while index < bytes.count {
+            guard bytes[index] == UInt8(ascii: "<") else {
+                index += 1
+                continue
+            }
+            if starts(bytes, at: index, with: "<!--") {
+                index = find("-->", in: bytes, from: index + 4).map { $0 + 3 } ?? bytes.count
+                continue
+            }
+            guard let (tag, end) = startTag(in: bytes, at: index) else {
+                index += 1
+                continue
+            }
+            let (firstReplacement, secondReplacement) = replace(tag)
+            if let firstReplacement {
+                firstOut.append(contentsOf: bytes[firstCopied..<index])
+                firstOut.append(contentsOf: firstReplacement.utf8)
+                firstCopied = end
+            }
+            if let secondReplacement {
+                secondOut.append(contentsOf: bytes[secondCopied..<index])
+                secondOut.append(contentsOf: secondReplacement.utf8)
+                secondCopied = end
+            }
+            index = end
+            if tag.name == "script" || tag.name == "style" {
+                index = find("</\(tag.name)", in: bytes, from: index) ?? bytes.count
+            }
+        }
+        firstOut.append(contentsOf: bytes[firstCopied...])
+        secondOut.append(contentsOf: bytes[secondCopied...])
+        return (String(decoding: firstOut, as: UTF8.self), String(decoding: secondOut, as: UTF8.self))
+    }
+
     /// The start tag beginning at `start`, and the index just past its `>`. Nil if
     /// what begins there is not a start tag, or the document ends inside it.
     private static func startTag(in bytes: [UInt8], at start: Int) -> (HTMLTag, end: Int)? {
@@ -134,10 +184,26 @@ enum HTMLTags {
     /// Where `text` next occurs, letters compared without regard to case.
     private static func find(_ text: String, in bytes: [UInt8], from start: Int) -> Int? {
         let needle = Array(text.lowercased().utf8)
-        guard start <= bytes.count - needle.count else { return nil }
-        return (start...(bytes.count - needle.count)).first { offset in
-            needle.indices.allSatisfy { lowercased(bytes[offset + $0]) == needle[$0] }
+        guard !needle.isEmpty, start <= bytes.count - needle.count else { return nil }
+        let firstLower = needle[0]
+        let firstUpper = (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(firstLower) ? firstLower - 32 : firstLower
+        let limit = bytes.count - needle.count
+        var offset = start
+        while offset <= limit {
+            let b = bytes[offset]
+            if b == firstLower || b == firstUpper {
+                var matched = true
+                for i in 1..<needle.count {
+                    if lowercased(bytes[offset + i]) != needle[i] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched { return offset }
+            }
+            offset += 1
         }
+        return nil
     }
 
     private static func lowercased(_ byte: UInt8) -> UInt8 {

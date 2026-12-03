@@ -1,5 +1,6 @@
 import Foundation
 import HeydayKit
+import HeydayWidgetKit
 import Observation
 
 /// One configured mail account: its connection state machine, live mail service,
@@ -26,6 +27,10 @@ final class AccountSlot: Identifiable {
 @MainActor
 @Observable
 final class AppServices {
+    /// Shared composition root used by both the SwiftUI app scene and iOS background task
+    /// wakes so cold background launches and foreground UI always share live accounts.
+    static let shared = AppServices()
+
     /// All configured accounts, in the order added.
     private(set) var slots: [AccountSlot] = []
     /// Which account is shown in the main window.
@@ -36,14 +41,27 @@ final class AppServices {
     private(set) var onboardingSession: Store<AccountFeature>?
     /// Modal sheet store shown when adding another account alongside existing ones.
     var addingSession: Store<AccountFeature>?
+    /// Outcome of the most recent background or manual full sync pass, shown in iOS Settings.
+    private(set) var lastBackgroundSync: BackgroundSyncRecord?
+    /// True while a full background/manual sync pass is actively running.
+    private(set) var isBackgroundSyncRunning = false
+    /// Deep link queued while accounts are still restoring on cold launch.
+    @ObservationIgnored var pendingWidgetDeepLink: WidgetDeepLink?
 
     /// The translation service and language chosen, shared across accounts and windows.
     let translation: Store<TranslationSettingsFeature>
 
     @ObservationIgnored private let accountStore: AccountStore
+    @ObservationIgnored private let announcedMailStore: JSONFileStore<AnnouncedMailLedger>
+    @ObservationIgnored private let backgroundSyncRecordStore: JSONFileStore<BackgroundSyncRecord>
+    @ObservationIgnored private var announcedMailLedger: AnnouncedMailLedger
+    @ObservationIgnored private var isInBackground = false
     @ObservationIgnored private let passwords = KeychainPasswordStore()
     @ObservationIgnored private let oauthController = OAuthSignInController()
+    @ObservationIgnored private let protonTransport = ProtonNativeBridge()
     @ObservationIgnored private let translationKeys = KeychainTranslationKeyStore()
+    /// Shared ephemeral in-memory image cache & request coalescer (zero disk writes).
+    @ObservationIgnored private let imageLoader = CachingImageLoader(upstream: URLSessionImageLoader())
     /// Holds the newly verified `MailService` for an onboarding or Add Account flow
     /// until the store transitions to `.ready` and promotes it into an `AccountSlot`.
     @ObservationIgnored private let draftConnection = Connection()
@@ -53,6 +71,10 @@ final class AppServices {
             accountsURL: Self.supportDirectory.appending(path: "accounts.json"),
             legacyAccountURL: Self.supportDirectory.appending(path: "account.json")
         )
+        announcedMailStore = JSONFileStore(url: Self.supportDirectory.appending(path: "announced-mail.json"))
+        backgroundSyncRecordStore = JSONFileStore(url: Self.supportDirectory.appending(path: "background-sync.json"))
+        announcedMailLedger = (try? announcedMailStore.load()) ?? AnnouncedMailLedger()
+        lastBackgroundSync = try? backgroundSyncRecordStore.load()
         translation = Store(
             // Until the saved choices are read: Google Translate, into the Mac's own language.
             initialState: .init(settings: TranslationSettings(
@@ -131,9 +153,179 @@ final class AppServices {
 
     /// Brings every connected workspace up to date when the app comes to the front.
     func cameToTheFront() {
+        isInBackground = false
         for workspace in connectedWorkspaces {
             workspace.cameToTheFront()
         }
+    }
+
+    /// Pauses long-running foreground listeners cleanly when iOS moves the app into the background.
+    func enteredBackground() {
+        isInBackground = true
+        for workspace in connectedWorkspaces {
+            workspace.pauseLiveUpdates()
+        }
+    }
+
+    /// Whether any connected workspace is still finishing Set Aside caching or move confirmations.
+    var hasPendingBackgroundWork: Bool {
+        connectedWorkspaces.contains { $0.hasPendingBackgroundWork }
+    }
+
+    /// Reconciles the app icon badge and persisted announcement ledger across all loaded
+    /// accounts, posting local notifications only for genuinely new arrivals.
+    @discardableResult
+    func syncBadgeAndAnnounceNewMail(allowPrompt: Bool) async -> Int {
+        if let unseen = totalUnseenMeboxCount {
+            await NewMail.showBadge(unseen)
+        }
+
+        let byAccount = unseenToAnnounceByAccount
+        guard !byAccount.isEmpty else { return 0 }
+
+        var ledger = announcedMailLedger
+        if hasRestored {
+            ledger.prune(keeping: Set(slots.map(\.id)))
+        }
+
+        let accountEmails = Dictionary(uniqueKeysWithValues: slots.map { ($0.id, $0.account.sender.address) })
+        let showsAccountLabel = accountEmails.count > 1
+
+        var arrivalsByAccount: [(accountID: MailAccount.ID, label: String?, arrivals: [Conversation])] = []
+        for (accountID, conversations) in byAccount {
+            let newIDs = Set(ledger.reconcile(accountID: accountID, currentConversationIDs: conversations.map(\.id)))
+            if !newIDs.isEmpty {
+                let arrivals = conversations.filter { newIDs.contains($0.id) }
+                let label = showsAccountLabel ? accountEmails[accountID] : nil
+                arrivalsByAccount.append((accountID, label, arrivals))
+            }
+        }
+
+        if ledger != announcedMailLedger {
+            announcedMailLedger = ledger
+            try? announcedMailStore.save(ledger)
+        }
+
+        var posted = 0
+        for batch in arrivalsByAccount {
+            posted += await NewMail.notify(
+                about: batch.arrivals,
+                accountID: batch.accountID,
+                accountEmail: batch.label,
+                allowPrompt: allowPrompt
+            )
+        }
+        return posted
+    }
+
+    /// Runs a bounded, one-shot background sync across every configured account: restores
+    /// credentials if cold-launched, refreshes Inbox / Set Aside / Reply Later / cross-device
+    /// rules, writes fresh WidgetKit snapshots, updates the Home Screen badge, and announces
+    /// genuinely new mail using the persisted ledger.
+    @discardableResult
+    func performBackgroundSync(kind: BackgroundSyncKind) async -> BackgroundSyncRecord {
+        isBackgroundSyncRunning = true
+        defer { isBackgroundSyncRunning = false }
+
+        restoreIfNeeded()
+
+        guard !slots.isEmpty else {
+            return recordBackgroundSync(
+                kind: kind,
+                outcome: .noAccounts,
+                accountsSynced: 0,
+                notificationsPosted: 0
+            )
+        }
+
+        for slot in slots {
+            if case .unavailable(_, let error) = slot.session.state, error.kind != .loginRefused {
+                slot.session.send(.retryRequested)
+            }
+        }
+
+        let clock = ContinuousClock()
+        let connectDeadline = clock.now + kind.connectTimeout
+        while !Task.isCancelled && clock.now < connectDeadline {
+            let allSettled = slots.allSatisfy { slot in
+                if slot.workspace != nil { return true }
+                switch slot.session.state {
+                case .restoring, .connecting, .ready:
+                    return false
+                case .settingUp, .authorizing, .protonChallenging, .protonSubmittingChallenge, .unavailable:
+                    return true
+                }
+            }
+            if allSettled { break }
+            try? await Task.sleep(for: .milliseconds(75))
+        }
+
+        let workspaces = connectedWorkspaces
+        guard !workspaces.isEmpty else {
+            let outcome: BackgroundSyncRecord.Outcome = Task.isCancelled ? .timedOut : .failed
+            return recordBackgroundSync(
+                kind: kind,
+                outcome: outcome,
+                accountsSynced: 0,
+                notificationsPosted: 0
+            )
+        }
+
+        let includeOfflineSetAside = kind.includesOfflineSetAside
+        let syncTimeout = kind.syncTimeout
+        var accountsSynced = 0
+        await withTaskGroup(of: Bool.self) { group in
+            for workspace in workspaces {
+                group.addTask {
+                    await workspace.performBackgroundRefresh(
+                        includeOfflineSetAside: includeOfflineSetAside,
+                        timeout: syncTimeout
+                    )
+                }
+            }
+            for await succeeded in group {
+                if succeeded { accountsSynced += 1 }
+            }
+        }
+
+        // Persist fresh widget data, badge, and notifications even if one account timed out,
+        // so any mail that arrived during the wake is reflected immediately.
+        _ = await publishWidgetSnapshotNow()
+        let notificationsPosted = await syncBadgeAndAnnounceNewMail(allowPrompt: kind == .manual)
+
+        let outcome: BackgroundSyncRecord.Outcome = if Task.isCancelled {
+            .timedOut
+        } else if accountsSynced > 0 {
+            .succeeded
+        } else {
+            .failed
+        }
+
+        return recordBackgroundSync(
+            kind: kind,
+            outcome: outcome,
+            accountsSynced: accountsSynced,
+            notificationsPosted: notificationsPosted
+        )
+    }
+
+    private func recordBackgroundSync(
+        kind: BackgroundSyncKind,
+        outcome: BackgroundSyncRecord.Outcome,
+        accountsSynced: Int,
+        notificationsPosted: Int
+    ) -> BackgroundSyncRecord {
+        let record = BackgroundSyncRecord(
+            completedAt: Date(),
+            kind: kind,
+            outcome: outcome,
+            accountsSynced: accountsSynced,
+            unreadMeboxCount: totalUnseenMeboxCount,
+            notificationsPosted: notificationsPosted
+        )
+        lastBackgroundSync = record
+        try? backgroundSyncRecordStore.save(record)
+        return record
     }
 
     // MARK: Switching, adding, and removing accounts
@@ -159,8 +351,15 @@ final class AppServices {
     }
 
     func dismissAddingAccount() {
-        if let addingSession, case .authorizing = addingSession.state {
-            Task { await oauthController.cancel() }
+        if let addingSession {
+            switch addingSession.state {
+            case .authorizing:
+                Task { await oauthController.cancel() }
+            case .protonChallenging, .protonSubmittingChallenge:
+                addingSession.send(.protonChallengeCancelled)
+            default:
+                break
+            }
         }
         addingSession = nil
         Task { await draftConnection.set(nil) }
@@ -168,8 +367,7 @@ final class AppServices {
 
     /// Promotes a newly connected onboarding or Add Account flow into a live `AccountSlot`.
     func promoteDraftAccount(_ account: MailAccount, directory: MailboxDirectory) async {
-        guard let service = await draftConnection.service else { return }
-        await draftConnection.set(nil)
+        guard let service = await draftConnection.take() else { return }
 
         let workspace = makeWorkspace(for: account, directory: directory, service: service)
         if let existingIndex = slots.firstIndex(where: { $0.id == account.id }) {
@@ -236,6 +434,7 @@ final class AppServices {
                 passwords: passwords,
                 ispdb: ISPDBClient(),
                 oauthClient: OAuth2Client(),
+                protonTransport: protonTransport,
                 authorizeOAuth: { account, config throws(OAuth2Error) in
                     try await oauthController.authorize(account: account, config: config)
                 },
@@ -253,9 +452,28 @@ final class AppServices {
                     }
                     return directory
                 },
+                connectProton: { [weak self, protonTransport] account, handle, protonSession throws(MailError) in
+                    let service = ProtonMailService(
+                        account: account,
+                        handle: handle,
+                        session: protonSession,
+                        transport: protonTransport,
+                        onSessionRefreshed: { updated in
+                            if let secret = try? updated.encodedSecret() {
+                                try? passwords.save(secret, for: account)
+                            }
+                        }
+                    )
+                    let directory = try await service.directory()
+                    if let slot = await slotBox.slot {
+                        await slot.connection.set(service)
+                        await self?.attachWorkspace(to: slot, account: account, directory: directory, service: service)
+                    }
+                    return directory
+                },
                 disconnect: { [weak self] in
                     if let slot = await slotBox.slot {
-                        await slot.connection.set(nil)
+                        await slot.connection.set(nil, logoutOnClose: true)
                         await self?.finishRemovingSlot(id: slot.id)
                     }
                 }
@@ -291,6 +509,7 @@ final class AppServices {
                 passwords: passwords,
                 ispdb: ISPDBClient(),
                 oauthClient: OAuth2Client(),
+                protonTransport: protonTransport,
                 authorizeOAuth: { account, config throws(OAuth2Error) in
                     try await oauthController.authorize(account: account, config: config)
                 },
@@ -304,8 +523,24 @@ final class AppServices {
                     await draftConnection.set(service)
                     return directory
                 },
+                connectProton: { [protonTransport] account, handle, protonSession throws(MailError) in
+                    let service = ProtonMailService(
+                        account: account,
+                        handle: handle,
+                        session: protonSession,
+                        transport: protonTransport,
+                        onSessionRefreshed: { updated in
+                            if let secret = try? updated.encodedSecret() {
+                                try? passwords.save(secret, for: account)
+                            }
+                        }
+                    )
+                    let directory = try await service.directory()
+                    await draftConnection.set(service)
+                    return directory
+                },
                 disconnect: {
-                    await draftConnection.set(nil)
+                    await draftConnection.set(nil, logoutOnClose: true)
                 }
             )
         )
@@ -319,9 +554,16 @@ final class AppServices {
     ) {
         slot.account = account
         slot.workspace = makeWorkspace(for: account, directory: directory, service: service)
+        flushPendingWidgetDeepLinkIfReady()
     }
 
     private func finishRemovingSlot(id: MailAccount.ID) {
+        if let removed = slots.first(where: { $0.id == id }) {
+            let offlineStore = offlineSetAsideStore(for: removed.account)
+            Task { await offlineStore.removeAll() }
+        }
+        announcedMailLedger.removeAccount(id)
+        try? announcedMailStore.save(announcedMailLedger)
         slots.removeAll { $0.id == id }
         if activeAccountID == id {
             activeAccountID = slots.first?.id
@@ -337,12 +579,25 @@ final class AppServices {
         try? accountStore.save(saved)
     }
 
+    func offlineSetAsideStore(for account: MailAccount) -> OfflineSetAsideStore {
+        OfflineSetAsideStore(directoryURL: Self.offlineSetAsideDirectory(for: account))
+    }
+
+    func offlineSetAsideCount(for account: MailAccount) -> Int {
+        let index = offlineSetAsideStore(for: account).loadIndexSynchronously()
+        return Conversation.group(index.summaries.filter { !$0.isAppData }).count
+    }
+
+    private static func offlineSetAsideDirectory(for account: MailAccount) -> URL {
+        supportDirectory.appending(path: "offline-set-aside-\(account.sender.key)", directoryHint: .isDirectory)
+    }
+
     private func makeWorkspace(for account: MailAccount, directory: MailboxDirectory, service: any MailService) -> Workspace {
         Workspace(
             account: account,
             directory: directory,
             service: service,
-            imageLoader: URLSessionImageLoader(),
+            imageLoader: imageLoader,
             translation: translation,
             translationKeys: translationKeys,
             translationTransport: URLSessionTransport(),
@@ -350,7 +605,9 @@ final class AppServices {
             foldersStore: JSONFileStore(url: Self.supportDirectory.appending(path: "folders-\(account.sender.key).json")),
             notificationsStore: JSONFileStore(url: Self.supportDirectory.appending(path: "notifications-\(account.sender.key).json")),
             visitsStore: JSONFileStore(url: Self.supportDirectory.appending(path: "visits-\(account.sender.key).json")),
-            bubbleUpsStore: JSONFileStore(url: Self.supportDirectory.appending(path: "bubbleups-\(account.sender.key).json"))
+            bubbleUpsStore: JSONFileStore(url: Self.supportDirectory.appending(path: "bubbleups-\(account.sender.key).json")),
+            offlineSetAsideStore: offlineSetAsideStore(for: account),
+            startLiveUpdatesImmediately: !(isInBackground || PlatformLifecycle.isApplicationInBackground)
         )
     }
 
@@ -381,8 +638,19 @@ final class AppServices {
 actor Connection {
     private(set) var service: (any MailService)?
 
-    func set(_ service: (any MailService)?) {
-        self.service = service
+    func set(_ newService: (any MailService)?, logoutOnClose: Bool = false) async {
+        let previous = service
+        service = newService
+        if let proton = previous as? ProtonMailService {
+            await proton.close(logout: logoutOnClose)
+        }
+    }
+
+    /// Transfers ownership of the live service without closing it (used when promoting a draft flow).
+    func take() -> (any MailService)? {
+        let current = service
+        service = nil
+        return current
     }
 }
 

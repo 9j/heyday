@@ -50,13 +50,18 @@ public struct OAuth2AccountConfig: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// How an account authenticates to its IMAP and SMTP servers.
+/// How an account authenticates to its mail server or native provider API.
 public enum MailAuthMethod: Codable, Equatable, Hashable, Sendable {
     case password
     case oauth2(OAuth2AccountConfig)
+    case protonNative
 
     public var isOAuth2: Bool {
         if case .oauth2 = self { true } else { false }
+    }
+
+    public var isProtonNative: Bool {
+        self == .protonNative
     }
 
     public var oauthConfig: OAuth2AccountConfig? {

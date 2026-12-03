@@ -1,0 +1,4 @@
+module ProtonNative {
+    header "ProtonNative.h"
+    export *
+}

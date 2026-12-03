@@ -36,6 +36,74 @@ final class MailPrintController {
         }
         job.start()
     }
+
+    /// Prepares print-ready messages from an already-loaded thread, keeping revealed images
+    /// and fetching non-tracking shared images via `imageLoader` (online or from offline cache).
+    static func prepareMessages(
+        _ targets: [FullMessage],
+        from loaded: ThreadFeature.Loaded,
+        imageLoader: any RemoteImageLoader
+    ) async -> [MailPrintMessage] {
+        var prepared: [MailPrintMessage] = []
+        prepared.reserveCapacity(targets.count)
+        for message in targets {
+            let shownAsSent = loaded.shownAsSent.contains(message.id)
+            if shownAsSent {
+                prepared.append(MailPrintMessage(
+                    summary: message.summary,
+                    bodyHTML: message.html,
+                    attachments: message.attachments,
+                    isShownAsSent: true
+                ))
+            } else {
+                let body = loaded.bodies[message.id] ?? MailBodyProtector.protect(message.html)
+                let images = await fetchSharedImages(
+                    for: body,
+                    existing: loaded.images(in: message.id),
+                    loader: imageLoader
+                )
+                prepared.append(MailPrintMessage(
+                    summary: message.summary,
+                    bodyHTML: body.htmlForPrinting(loadedImages: images),
+                    attachments: message.attachments,
+                    isShownAsSent: false
+                ))
+            }
+        }
+        return prepared
+    }
+
+    private static func fetchSharedImages(
+        for body: ProtectedBody,
+        existing: [Int: ImageLoad],
+        loader: any RemoteImageLoader
+    ) async -> [Int: RemoteImage] {
+        var resolved: [Int: RemoteImage] = [:]
+        for (index, state) in existing {
+            if case .loaded(let image) = state {
+                resolved[index] = image
+            }
+        }
+
+        let toFetch: [(Int, URL)] = body.images.enumerated().compactMap { index, held in
+            guard held.looksShared, resolved[index] == nil else { return nil }
+            return (index, held.url)
+        }
+        guard !toFetch.isEmpty else { return resolved }
+
+        await withTaskGroup(of: (Int, RemoteImage?).self) { group in
+            for (index, url) in toFetch {
+                group.addTask {
+                    let fetched = try? await loader.image(at: url)
+                    return (index, fetched)
+                }
+            }
+            for await (index, image) in group {
+                if let image { resolved[index] = image }
+            }
+        }
+        return resolved
+    }
 }
 
 @MainActor

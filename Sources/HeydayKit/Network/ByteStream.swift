@@ -69,8 +69,13 @@ public struct URLSessionStreamConnector: ByteStreamConnector {
         let task: URLSessionStreamTask
 
         func read(timeout: TimeInterval) async throws(StreamError) -> Data {
+            let task = self.task
             do {
-                let (data, atEOF) = try await task.readData(ofMinLength: 1, maxLength: 64 * 1024, timeout: timeout)
+                let (data, atEOF) = try await withTaskCancellationHandler {
+                    try await task.readData(ofMinLength: 1, maxLength: 64 * 1024, timeout: timeout)
+                } onCancel: {
+                    task.cancel()
+                }
                 if let data, !data.isEmpty { return data }
                 throw StreamError(atEOF ? "The server closed the connection." : "The server sent nothing.")
             } catch let error as StreamError {
@@ -81,8 +86,13 @@ public struct URLSessionStreamConnector: ByteStreamConnector {
         }
 
         func write(_ data: Data) async throws(StreamError) {
+            let task = self.task
             do {
-                try await task.write(data, timeout: 30)
+                try await withTaskCancellationHandler {
+                    try await task.write(data, timeout: 30)
+                } onCancel: {
+                    task.cancel()
+                }
             } catch {
                 throw StreamError(error.localizedDescription)
             }
@@ -141,10 +151,14 @@ extension ServerEndpoint {
 }
 
 /// Reads lines and counted byte runs from a `ByteStream`, which delivers bytes in
-/// arbitrary chunks.
+/// arbitrary chunks. Advances a cursor instead of shifting remaining bytes on every read,
+/// keeping multi-megabyte fetches strictly linear O(N).
 actor BufferedReader {
+    private static let compactThreshold = 64 * 1024
+
     private let stream: any ByteStream
     private var buffer = Data()
+    private var readOffset = 0
 
     init(stream: any ByteStream) {
         self.stream = stream
@@ -152,31 +166,54 @@ actor BufferedReader {
 
     /// The next line, without its CRLF.
     func line(timeout: TimeInterval) async throws(StreamError) -> Data {
+        var scanFrom = readOffset
         while true {
-            if let lineFeed = buffer.firstIndex(of: UInt8(ascii: "\n")) {
-                var line = buffer[buffer.startIndex..<lineFeed]
-                if line.last == UInt8(ascii: "\r") { line = line.dropLast() }
-                let result = Data(line)
-                buffer = Data(buffer[buffer.index(after: lineFeed)...])
+            if scanFrom < buffer.count,
+               let lineFeed = buffer[scanFrom...].firstIndex(of: UInt8(ascii: "\n")) {
+                var end = lineFeed
+                if end > readOffset, buffer[end - 1] == UInt8(ascii: "\r") {
+                    end -= 1
+                }
+                let result = Data(buffer[readOffset..<end])
+                readOffset = lineFeed + 1
+                compactIfNeeded()
                 return result
             }
+            scanFrom = buffer.count
             buffer.append(try await stream.read(timeout: timeout))
         }
     }
 
     /// Exactly `count` bytes.
     func bytes(_ count: Int, timeout: TimeInterval) async throws(StreamError) -> Data {
-        while buffer.count < count {
+        guard count > 0 else { return Data() }
+        while buffer.count - readOffset < count {
             buffer.append(try await stream.read(timeout: timeout))
         }
-        let result = Data(buffer.prefix(count))
-        buffer = Data(buffer.dropFirst(count))
+        let end = readOffset + count
+        let result = Data(buffer[readOffset..<end])
+        readOffset = end
+        compactIfNeeded()
         return result
     }
 
     /// Forgets buffered plaintext. Called after STARTTLS, when nothing read before
     /// the handshake may be trusted.
     func discardBuffer() {
-        buffer.removeAll()
+        buffer.removeAll(keepingCapacity: false)
+        readOffset = 0
+    }
+
+    private func compactIfNeeded() {
+        if readOffset >= buffer.count {
+            // Reuse allocated storage for small buffers, release huge multi-MB spikes.
+            buffer.removeAll(keepingCapacity: buffer.count <= Self.compactThreshold * 4)
+            readOffset = 0
+        } else if readOffset >= Self.compactThreshold, readOffset * 2 >= buffer.count {
+            // Re-slice into a fresh 0-based Data so consumed prefix memory is freed
+            // and indices remain strictly 0..<buffer.count.
+            buffer = Data(buffer[readOffset...])
+            readOffset = 0
+        }
     }
 }

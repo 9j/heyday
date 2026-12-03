@@ -1,5 +1,8 @@
 import HeydayKit
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// The app's settings: the connected account, what the Screener has been told,
 /// what to notify about, where Reply Later and Set Aside are kept, and who translates. A window of tabs on
@@ -183,7 +186,7 @@ private struct AccountSettings: View {
                         HStack(spacing: 8) {
                             Text(Self.describe(account.authMethod))
                                 .foregroundStyle(.secondary)
-                            if account.authMethod.isOAuth2 {
+                            if account.authMethod.isOAuth2 || account.authMethod.isProtonNative {
                                 Button("Sign In Again") { slot.session.send(.reauthorizeRequested) }
                             }
                         }
@@ -194,9 +197,15 @@ private struct AccountSettings: View {
                     }
                 }
 
-                Section {
-                    LabeledContent("Incoming Mail (IMAP)", value: Self.describe(account.imap))
-                    LabeledContent("Outgoing Mail (SMTP)", value: Self.describe(account.smtp))
+                if account.authMethod.isProtonNative {
+                    Section {
+                        LabeledContent("Connection", value: "Proton Mail API (Direct, End-to-End Encrypted)")
+                    }
+                } else {
+                    Section {
+                        LabeledContent("Incoming Mail (IMAP)", value: Self.describe(account.imap))
+                        LabeledContent("Outgoing Mail (SMTP)", value: Self.describe(account.smtp))
+                    }
                 }
 
                 if let workspace = slot.workspace {
@@ -216,6 +225,10 @@ private struct AccountSettings: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+
+                #if os(iOS)
+                BackgroundSyncSettingsSection(services: services)
+                #endif
 
                 Section {
                     if !hasMultipleAccounts {
@@ -263,7 +276,7 @@ private struct AccountSettings: View {
         case .connecting, .restoring:
             ProgressView()
                 .controlSize(.small)
-        case .authorizing:
+        case .authorizing, .protonChallenging, .protonSubmittingChallenge:
             Text("Signing In…")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -289,6 +302,7 @@ private struct AccountSettings: View {
         switch auth {
         case .password: "Password"
         case .oauth2(let config): "OAuth 2.0 (\(config.provider.displayName))"
+        case .protonNative: "Proton Mail (Direct)"
         }
     }
 
@@ -301,6 +315,77 @@ private struct AccountSettings: View {
         return "\(endpoint.host):\(endpoint.port), \(security)"
     }
 }
+
+#if os(iOS)
+private struct BackgroundSyncSettingsSection: View {
+    let services: AppServices
+    @Environment(\.openURL) private var openURL
+    @State private var refreshStatus: UIBackgroundRefreshStatus = UIApplication.shared.backgroundRefreshStatus
+
+    var body: some View {
+        Section {
+            LabeledContent("Background App Refresh") {
+                Text(Self.describe(refreshStatus))
+                    .foregroundStyle(refreshStatus == .available ? Color.secondary : Color.orange)
+            }
+
+            if refreshStatus == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
+                Button("Open iOS Settings") {
+                    openURL(url)
+                }
+            }
+
+            LabeledContent("Last Background Sync") {
+                HStack(spacing: 8) {
+                    Text(Self.describe(services.lastBackgroundSync, isRunning: services.isBackgroundSyncRunning))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                    Button("Sync Now") {
+                        Task { await services.performBackgroundSync(kind: .manual) }
+                    }
+                    .disabled(services.isBackgroundSyncRunning)
+                }
+            }
+        } header: {
+            Text("Background Sync")
+        } footer: {
+            Text("Heyday periodically wakes in the background to fetch new mail, refresh widgets and badges, and cache Set Aside offline. iOS controls the exact schedule (typically every 15–30 minutes) based on battery and usage.")
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.backgroundRefreshStatusDidChangeNotification)) { _ in
+            refreshStatus = UIApplication.shared.backgroundRefreshStatus
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .appBecameActive)) { _ in
+            refreshStatus = UIApplication.shared.backgroundRefreshStatus
+        }
+    }
+
+    private static func describe(_ status: UIBackgroundRefreshStatus) -> String {
+        switch status {
+        case .available: "Enabled"
+        case .denied: "Off in Settings"
+        case .restricted: "Restricted"
+        @unknown default: "Unknown"
+        }
+    }
+
+    private static func describe(_ record: BackgroundSyncRecord?, isRunning: Bool) -> String {
+        if isRunning { return "Syncing…" }
+        guard let record else { return "Scheduled" }
+        let time = record.completedAt.formatted(date: .omitted, time: .shortened)
+        switch record.outcome {
+        case .succeeded:
+            return "Updated \(time)"
+        case .noAccounts:
+            return "No accounts (\(time))"
+        case .timedOut:
+            return "Timed out (\(time))"
+        case .failed:
+            return "Couldn’t connect (\(time))"
+        }
+    }
+}
+#endif
 
 /// Every sender the Screener has an answer for, and a way to change the answer.
 private struct ScreenerSettings: View {

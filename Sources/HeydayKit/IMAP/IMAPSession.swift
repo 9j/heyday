@@ -78,6 +78,8 @@ actor IMAPSession {
     private var nextTag = 1
     private var capabilities: Set<String> = []
     private var selected: (mailbox: String, readOnly: Bool)?
+    /// The `UIDVALIDITY` reported by the server for the currently selected mailbox, if any.
+    private(set) var selectedUIDValidity: UInt32?
 
     private init(stream: any ByteStream) {
         self.stream = stream
@@ -195,12 +197,40 @@ actor IMAPSession {
     func select(_ mailbox: String, readOnly: Bool) async throws(MailError) -> Int {
         // Re-selecting is how IMAP reports new arrivals, so this always asks.
         selected = nil
+        selectedUIDValidity = nil
         let responses = try await run([.text(readOnly ? "EXAMINE " : "SELECT "), .string(mailbox)])
         selected = (mailbox, readOnly)
+        var exists = 0
         for response in responses {
-            if case .exists(let count) = response { return count }
+            switch response {
+            case .exists(let count):
+                exists = count
+            case .status(.ok, let text):
+                if let validity = Self.parseUIDValidity(in: text) {
+                    selectedUIDValidity = validity
+                }
+            default:
+                break
+            }
         }
-        return 0
+        return exists
+    }
+
+    private static func parseUIDValidity(in text: String) -> UInt32? {
+        guard let match = text.firstMatch(of: /(?i)\[UIDVALIDITY\s+(\d+)\]/) else { return nil }
+        return UInt32(match.1)
+    }
+
+    /// Lightweight flags-only fetch for already-cached UIDs during incremental refresh.
+    func fetchFlags(_ uids: [UInt32]) async throws(MailError) -> [UInt32: Set<String>] {
+        guard !uids.isEmpty else { return [:] }
+        var flagsByUID: [UInt32: Set<String>] = [:]
+        flagsByUID.reserveCapacity(uids.count)
+        for response in try await run([.text("UID FETCH \(Self.sequenceSet(uids)) (UID FLAGS)")], timeout: 60) {
+            guard case .fetch(let fields) = response, let uid = fields["UID"]?.text.flatMap(UInt32.init) else { continue }
+            flagsByUID[uid] = Set(fields["FLAGS"]?.items.compactMap(\.text).map { $0.lowercased() } ?? [])
+        }
+        return flagsByUID
     }
 
     /// Every UID in the selected mailbox matching the criteria, ascending.

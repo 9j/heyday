@@ -99,6 +99,45 @@ private func page(_ uids: [UInt32], hasMore: Bool = false) -> SummaryPage {
         _ = feature.reduce(&state, .listingChosen(.box(.paperTrail)))
         #expect(state.visitCutoff == .pending)
     }
+
+    @Test func batchSelectionTogglesSelectAllClearsAndPrunesOnRemovalWithoutPushingDetail() {
+        var state = NavigationFeature.State()
+        _ = feature.reduce(&state, .selectionChanged(["a"]))
+        #expect(!state.isBatchSelecting)
+
+        // Tapping an avatar enters batch selection and clears open-thread selection.
+        _ = feature.reduce(&state, .batchSelectionToggled("a"))
+        #expect(state.isBatchSelecting)
+        #expect(state.batchSelection == ["a"])
+        #expect(state.selection.isEmpty)
+
+        // Adding another row accumulates multi-selection.
+        _ = feature.reduce(&state, .batchSelectionToggled("b"))
+        #expect(state.batchSelection == ["a", "b"])
+
+        // Removing checked rows from the list prunes batchSelection and never selects a neighbor.
+        _ = feature.reduce(&state, .conversationsLeft(listBefore: ["a", "b", "c"], listAfter: ["c"]))
+        #expect(!state.isBatchSelecting)
+        #expect(state.batchSelection.isEmpty)
+        #expect(state.selection.isEmpty)
+
+        // Select All and clear work cleanly, and changing listing resets batch selection.
+        _ = feature.reduce(&state, .batchSelectionSet(["a", "b", "c"]))
+        #expect(state.batchSelection == ["a", "b", "c"])
+        _ = feature.reduce(&state, .batchSelectionToggled("b"))
+        #expect(state.batchSelection == ["a", "c"])
+        _ = feature.reduce(&state, .listingChosen(.box(.paperTrail)))
+        #expect(!state.isBatchSelecting)
+
+        // Searching or dismissing search also clears batch selection.
+        _ = feature.reduce(&state, .batchSelectionToggled("x"))
+        #expect(state.isBatchSelecting)
+        _ = feature.reduce(&state, .searched("invoice"))
+        #expect(!state.isBatchSelecting)
+        _ = feature.reduce(&state, .batchSelectionToggled("y"))
+        _ = feature.reduce(&state, .batchSelectionCleared)
+        #expect(!state.isBatchSelecting)
+    }
 }
 
 @Suite struct MeboxSectionsTests {
@@ -802,6 +841,27 @@ private func page(_ uids: [UInt32], hasMore: Bool = false) -> SummaryPage {
         #expect(state.phase == .sent)
         #expect(feature.reduce(&state, .edited(.body, "too late")).isEmpty)
         #expect(state.draft.body.isEmpty)
+    }
+
+    @Test func aReplyPrefersReplyToHeaderOverFromAddress() {
+        let raw = Data("From: No Reply <noreply@service.example>\r\nReply-To: Support <help@service.example>\r\nSubject: Ticket #42\r\n\r\nHi".utf8)
+        let withReplyTo = FullMessage(
+            summary: MessageSummary(
+                id: .init(mailbox: "INBOX", uid: 10),
+                messageID: "<10@service.example>",
+                from: EmailAddress(name: "No Reply", address: "noreply@service.example"),
+                subject: "Ticket #42"
+            ),
+            html: "<p>Hi</p>",
+            raw: raw
+        )
+
+        var state = ComposeFeature.State(intent: .reply(to: withReplyTo.id), sender: me)
+        _ = feature.reduce(&state, .opened)
+        _ = feature.reduce(&state, .originalLoaded(.success(withReplyTo)))
+
+        #expect(state.draft.to == "help@service.example")
+        #expect(!MailAction.sent(recipientSummary: "Support").canBeTakenBack)
     }
 }
 

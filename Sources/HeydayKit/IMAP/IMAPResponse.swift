@@ -34,13 +34,14 @@ struct IMAPSyntaxError: Error, Equatable {
     let message: String
 }
 
-/// Reads IMAP's value syntax from the bytes of one complete response, literals included.
+/// Reads IMAP's value syntax directly from a `Data` slice without copying the buffer.
 struct IMAPValueParser {
-    private let bytes: [UInt8]
-    private var index = 0
+    private let bytes: Data
+    private var index: Data.Index
 
     init(_ data: Data) {
-        bytes = Array(data)
+        bytes = data
+        index = data.startIndex
     }
 
     /// Every value up to the end of the response.
@@ -48,7 +49,7 @@ struct IMAPValueParser {
         var values: [IMAPValue] = []
         while true {
             skipSpaces()
-            guard index < bytes.count else { return values }
+            guard index < bytes.endIndex else { return values }
             values.append(try value())
         }
     }
@@ -56,27 +57,29 @@ struct IMAPValueParser {
     private mutating func value() throws(IMAPSyntaxError) -> IMAPValue {
         switch bytes[index] {
         case UInt8(ascii: "("):
-            index += 1
+            index = bytes.index(after: index)
             var items: [IMAPValue] = []
             while true {
                 skipSpaces()
-                guard index < bytes.count else { throw IMAPSyntaxError(message: "A list was never closed.") }
+                guard index < bytes.endIndex else { throw IMAPSyntaxError(message: "A list was never closed.") }
                 if bytes[index] == UInt8(ascii: ")") {
-                    index += 1
+                    index = bytes.index(after: index)
                     return .list(items)
                 }
                 items.append(try value())
             }
         case UInt8(ascii: "\""):
-            index += 1
+            index = bytes.index(after: index)
             var content: [UInt8] = []
-            while index < bytes.count, bytes[index] != UInt8(ascii: "\"") {
-                if bytes[index] == UInt8(ascii: "\\"), index + 1 < bytes.count { index += 1 }
+            while index < bytes.endIndex, bytes[index] != UInt8(ascii: "\"") {
+                if bytes[index] == UInt8(ascii: "\\"), bytes.index(after: index) < bytes.endIndex {
+                    index = bytes.index(after: index)
+                }
                 content.append(bytes[index])
-                index += 1
+                index = bytes.index(after: index)
             }
-            guard index < bytes.count else { throw IMAPSyntaxError(message: "A quoted string was never closed.") }
-            index += 1
+            guard index < bytes.endIndex else { throw IMAPSyntaxError(message: "A quoted string was never closed.") }
+            index = bytes.index(after: index)
             return .string(Data(content))
         case UInt8(ascii: "{"):
             return .string(try literal())
@@ -87,15 +90,30 @@ struct IMAPValueParser {
 
     /// `{n}CRLF` followed by exactly n bytes.
     private mutating func literal() throws(IMAPSyntaxError) -> Data {
-        guard let close = bytes[index...].firstIndex(of: UInt8(ascii: "}")),
-              let count = Int(String(decoding: bytes[(index + 1)..<close], as: UTF8.self).filter(\.isNumber))
-        else { throw IMAPSyntaxError(message: "A literal has no length.") }
-        var start = close + 1
-        if start < bytes.count, bytes[start] == UInt8(ascii: "\r") { start += 1 }
-        if start < bytes.count, bytes[start] == UInt8(ascii: "\n") { start += 1 }
-        guard start + count <= bytes.count else { throw IMAPSyntaxError(message: "A literal is shorter than it claims.") }
-        index = start + count
-        return Data(bytes[start..<index])
+        guard let close = bytes[index...].firstIndex(of: UInt8(ascii: "}")) else {
+            throw IMAPSyntaxError(message: "A literal has no length.")
+        }
+        var count = 0
+        var hasDigits = false
+        var cursor = bytes.index(after: index)
+        while cursor < close {
+            let b = bytes[cursor]
+            if b >= UInt8(ascii: "0"), b <= UInt8(ascii: "9") {
+                count = count * 10 + Int(b - UInt8(ascii: "0"))
+                hasDigits = true
+            }
+            cursor = bytes.index(after: cursor)
+        }
+        guard hasDigits else { throw IMAPSyntaxError(message: "A literal has no length.") }
+        var start = bytes.index(after: close)
+        if start < bytes.endIndex, bytes[start] == UInt8(ascii: "\r") { start = bytes.index(after: start) }
+        if start < bytes.endIndex, bytes[start] == UInt8(ascii: "\n") { start = bytes.index(after: start) }
+        guard bytes.distance(from: start, to: bytes.endIndex) >= count else {
+            throw IMAPSyntaxError(message: "A literal is shorter than it claims.")
+        }
+        let end = bytes.index(start, offsetBy: count)
+        index = end
+        return Data(bytes[start..<end])
     }
 
     /// A bare word. A bracketed section such as `BODY[HEADER.FIELDS (FROM TO)]` is one
@@ -103,19 +121,21 @@ struct IMAPValueParser {
     private mutating func atom() -> IMAPValue {
         let start = index
         var bracketDepth = 0
-        while index < bytes.count {
+        while index < bytes.endIndex {
             let byte = bytes[index]
             if byte == UInt8(ascii: "[") { bracketDepth += 1 }
             if byte == UInt8(ascii: "]") { bracketDepth = max(0, bracketDepth - 1) }
             if bracketDepth == 0, byte == UInt8(ascii: " ") || byte == UInt8(ascii: "(") || byte == UInt8(ascii: ")") { break }
-            index += 1
+            index = bytes.index(after: index)
         }
         let text = String(decoding: bytes[start..<index], as: UTF8.self)
         return text.uppercased() == "NIL" ? .null : .atom(text)
     }
 
     private mutating func skipSpaces() {
-        while index < bytes.count, bytes[index] == UInt8(ascii: " ") { index += 1 }
+        while index < bytes.endIndex, bytes[index] == UInt8(ascii: " ") {
+            index = bytes.index(after: index)
+        }
     }
 }
 
@@ -144,7 +164,7 @@ enum IMAPResponse: Equatable, Sendable {
     case other
 
     init(_ data: Data) throws(IMAPSyntaxError) {
-        let (head, afterHead) = Self.word(data)
+        let (head, afterHead) = Self.word(data[...])
         if head == "+" {
             self = .continuation(String(decoding: afterHead, as: UTF8.self))
             return
@@ -168,6 +188,7 @@ enum IMAPResponse: Equatable, Sendable {
                 var parser = IMAPValueParser(payload)
                 let items = try parser.values().first?.items ?? []
                 var fetched: [String: IMAPValue] = [:]
+                fetched.reserveCapacity(items.count / 2)
                 for pair in stride(from: 0, to: items.count - 1, by: 2) {
                     if let key = items[pair].text {
                         fetched[Self.fetchKey(key)] = items[pair + 1]
@@ -213,12 +234,12 @@ enum IMAPResponse: Equatable, Sendable {
         return "BODY[]"
     }
 
-    /// The first space-delimited word and what follows it.
-    private static func word(_ data: Data) -> (String, Data) {
+    /// The first space-delimited word and a zero-copy slice of what follows it.
+    private static func word(_ data: Data.SubSequence) -> (String, Data.SubSequence) {
         guard let space = data.firstIndex(of: UInt8(ascii: " ")) else {
-            return (String(decoding: data, as: UTF8.self), Data())
+            return (String(decoding: data, as: UTF8.self), data[data.endIndex...])
         }
-        return (String(decoding: data[..<space], as: UTF8.self), Data(data[data.index(after: space)...]))
+        return (String(decoding: data[..<space], as: UTF8.self), data[data.index(after: space)...])
     }
 }
 

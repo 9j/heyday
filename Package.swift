@@ -10,9 +10,23 @@ let package = Package(
     platforms: [.macOS(.v15), .iOS(.v18)],
     products: [
         .library(name: "HeydayKit", targets: ["HeydayKit"]),
+        .library(name: "HeydayWidgetKit", targets: ["HeydayWidgetKit"]),
     ],
     targets: [
-        .target(name: "HeydayKit"),
-        .testTarget(name: "HeydayKitTests", dependencies: ["HeydayKit"]),
+        .target(name: "HeydayWidgetKit"),
+        .binaryTarget(
+            name: "ProtonNative",
+            path: "Vendor/ProtonNative.xcframework"
+        ),
+        .target(
+            name: "HeydayKit",
+            dependencies: ["HeydayWidgetKit", "ProtonNative"],
+            linkerSettings: [
+                .linkedFramework("Security"),
+                .linkedFramework("CoreFoundation"),
+                .linkedLibrary("resolv"),
+            ]
+        ),
+        .testTarget(name: "HeydayKitTests", dependencies: ["HeydayKit", "HeydayWidgetKit"]),
     ]
 )

@@ -136,6 +136,9 @@ private struct FeedCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             cardHeader
+                .draggable(workspace.dragPayload(for: [conversation])) {
+                    ConversationDragPreview(conversations: [conversation])
+                }
             cardBody
             cardFooter
         }

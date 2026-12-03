@@ -63,8 +63,8 @@ struct MailboxList: View {
 
     var body: some View {
         content
-            .navigationTitle(presentation.title)
-            .subtitled(subtitle)
+            .navigationTitle(navigationTitle)
+            .subtitled(workspace.isBatchSelecting ? "" : subtitle)
             .task(id: workspace.mailboxPath(for: listing)) {
                 if workspace.hasMailbox(for: listing) {
                     store.send(.refreshRequested)
@@ -106,7 +106,7 @@ struct MailboxList: View {
             ConversationListPlaceholder()
         case .loaded(let loaded):
             let older = olderMail(loaded)
-            let showsSetAsidePile = listing == .box(.mebox) && !workspace.setAsideConversations.isEmpty
+            let showsSetAsidePile = listing == .box(.mebox) && !workspace.setAsideConversations.isEmpty && !workspace.isBatchSelecting
             Group {
                 if workspace.conversations(for: listing).isEmpty, older != .onScroll {
                     ContentUnavailableView {
@@ -132,8 +132,17 @@ struct MailboxList: View {
                     .refreshable { await workspace.refresh(listing) }
                 }
             }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if listing == .box(.mebox), !workspace.waitingSenders.isEmpty, !workspace.isBatchSelecting {
+                    MeboxScreenerPrompt(waitingSenders: workspace.waitingSenders) {
+                        workspace.navigation.send(.listingChosen(.screener))
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .motion(Motion.layout, value: workspace.waitingSenders.isEmpty)
             .overlay(alignment: .bottom) {
-                if listing == .box(.mebox) {
+                if listing == .box(.mebox), !workspace.isBatchSelecting {
                     SetAsidePile(workspace: workspace)
                         .padding(.horizontal, 16)
                         .padding(.bottom, setAsidePileClearance)
@@ -196,6 +205,13 @@ struct MailboxList: View {
         ]
     }
 
+    private var navigationTitle: String {
+        if workspace.isBatchSelecting {
+            return "\(workspace.batchSelectedConversations.count) Selected"
+        }
+        return presentation.title
+    }
+
     private var subtitle: String {
         switch listing {
         case .box(.mebox):
@@ -204,6 +220,15 @@ struct MailboxList: View {
         case .screener:
             let waiting = workspace.badge(for: listing)
             return waiting == 0 ? "" : "\(waiting) waiting"
+        case .appFolder(.setAside):
+            switch workspace.offlineSetAsideStatus {
+            case .empty:
+                return ""
+            case .saving(let cached, let total):
+                return "Saving offline (\(cached)/\(total))…"
+            case .saved:
+                return "Saved offline"
+            }
         case .box, .screenedOut, .appFolder, .mailbox:
             return ""
         }

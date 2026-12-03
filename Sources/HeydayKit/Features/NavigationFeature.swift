@@ -30,6 +30,11 @@ public struct NavigationFeature: Feature {
         /// The search on screen. It covers `listing` until it is dismissed.
         public fileprivate(set) var search: String?
         public fileprivate(set) var selection: Set<Conversation.ID> = []
+        /// Conversations checked for a batch action on mobile (entered by tapping a row's avatar).
+        /// Kept separate from `selection` so checking rows never opens a thread detail view.
+        public fileprivate(set) var batchSelection: Set<Conversation.ID> = []
+        /// Whether mobile batch-selection mode is currently active.
+        public var isBatchSelecting: Bool { !batchSelection.isEmpty }
         /// Conversations opened since the list came on screen. Mebox keeps them
         /// under "New for You" until you leave, so a row does not jump away from
         /// under the pointer the moment it is read.
@@ -45,6 +50,12 @@ public struct NavigationFeature: Feature {
         case searched(String)
         case searchDismissed
         case selectionChanged(Set<Conversation.ID>)
+        /// Toggles one conversation in mobile batch-selection mode.
+        case batchSelectionToggled(Conversation.ID)
+        /// Replaces mobile batch-selection (e.g. Select All).
+        case batchSelectionSet(Set<Conversation.ID>)
+        /// Exits mobile batch-selection mode.
+        case batchSelectionCleared
         /// A conversation was opened and so marked seen.
         case conversationRead(Conversation.ID)
         /// The previous visit timestamp for the current box was read. Ignored once
@@ -72,14 +83,36 @@ public struct NavigationFeature: Feature {
             guard query != state.search else { break }
             state.search = query
             state.selection = []
+            state.batchSelection = []
 
         case .searchDismissed:
             guard state.search != nil else { break }
             state.search = nil
             state.selection = []
+            state.batchSelection = []
 
         case .selectionChanged(let selection):
             state.selection = selection
+            if !selection.isEmpty {
+                state.batchSelection = []
+            }
+
+        case .batchSelectionToggled(let id):
+            if state.batchSelection.contains(id) {
+                state.batchSelection.remove(id)
+            } else {
+                state.batchSelection.insert(id)
+                state.selection = []
+            }
+
+        case .batchSelectionSet(let selection):
+            state.batchSelection = selection
+            if !selection.isEmpty {
+                state.selection = []
+            }
+
+        case .batchSelectionCleared:
+            state.batchSelection = []
 
         case .conversationRead(let id):
             state.readThisVisit.insert(id)
@@ -91,6 +124,9 @@ public struct NavigationFeature: Feature {
 
         case .conversationsLeft(let before, let after):
             let remaining = Set(after)
+            if !state.batchSelection.isEmpty {
+                state.batchSelection.formIntersection(remaining)
+            }
             let stillSelected = state.selection.intersection(remaining)
             guard stillSelected != state.selection else { break }
             if !stillSelected.isEmpty {

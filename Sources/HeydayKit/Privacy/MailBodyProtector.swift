@@ -83,55 +83,44 @@ public enum MailBodyProtector {
     public static func protect(_ html: String) -> ProtectedBody {
         var images: [HeldImage] = []
         var report = PrivacyReport()
-        let display = rewrite(html, holdingBackImages: true, images: &images, report: &report)
-        var ignoredImages: [HeldImage] = []
-        var ignoredReport = PrivacyReport()
-        let quotable = rewrite(html, holdingBackImages: false, images: &ignoredImages, report: &ignoredReport)
-        return ProtectedBody(displayHTML: display, quotableHTML: quotable, images: images, report: report)
-    }
-
-    private static func rewrite(
-        _ html: String,
-        holdingBackImages: Bool,
-        images: inout [HeldImage],
-        report: inout PrivacyReport
-    ) -> String {
-        HTMLTags.rewrite(html) { tag in
+        let (display, quotable) = HTMLTags.rewritePair(html) { tag in
             switch tag.name {
             case "img":
-                guard let written = remoteURL(tag["src"]) else { return nil }
+                guard let written = remoteURL(tag["src"]) else { return (nil, nil) }
                 let url = TrackerRules.strippingTrackingParameters(written)
                 if let tracker = TrackerRules.openTracker(at: url) {
                     report.pixels.append(tracker)
-                    return ""
+                    return ("", "")
                 }
                 if isPixelSized(tag) {
                     report.pixels.append(MailTracker(kind: .pixel, service: nil, host: url.host?.lowercased() ?? ""))
-                    return ""
+                    return ("", "")
                 }
-                guard holdingBackImages else { return nil }
                 // An image the sender hides is not shown, so there is nothing to
                 // offer. It is not called a tracker: layouts hide pictures too.
-                if isHidden(tag) { return "" }
+                if isHidden(tag) { return ("", nil) }
                 let image = HeldImage(url: url, looksShared: TrackerRules.looksShared(imageAt: url), tag: tag)
                 images.append(image)
-                return placeholder(at: images.count - 1, for: image)
+                return (placeholder(at: images.count - 1, for: image), nil)
 
             case "a", "area":
-                return cleanedLink(tag, report: &report)
+                let cleaned = cleanedLink(tag, report: &report)
+                return (cleaned, cleaned)
 
             case "meta":
                 // A refresh sends the reader to another page without being asked.
-                return tag["http-equiv"]?.lowercased() == "refresh" ? "" : nil
+                let replacement = tag["http-equiv"]?.lowercased() == "refresh" ? "" : nil
+                return (replacement, replacement)
 
             case "base":
                 // Would redirect every relative address in the email.
-                return ""
+                return ("", "")
 
             default:
-                return nil
+                return (nil, nil)
             }
         }
+        return ProtectedBody(displayHTML: display, quotableHTML: quotable, images: images, report: report)
     }
 
     // MARK: Links

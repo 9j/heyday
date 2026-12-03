@@ -37,6 +37,8 @@ final class Workspace {
     let recentAction: Store<RecentActionFeature>
     /// Why a print or original-email export could not complete, until dismissed.
     var exportProblem: ExportProblem?
+    /// How up to date this account's local offline copy of Set Aside is.
+    var offlineSetAsideStatus: OfflineSetAsideStatus = .empty
 
     struct ExportProblem: Equatable {
         let title: String
@@ -44,6 +46,8 @@ final class Workspace {
     }
 
     @ObservationIgnored private let service: any MailService
+    @ObservationIgnored private let cachingService: SetAsideCachingMailService
+    @ObservationIgnored private let offlineSetAsideStore: OfflineSetAsideStore
     @ObservationIgnored private let imageLoader: any RemoteImageLoader
     @ObservationIgnored private let translationKeys: any TranslationKeyStore
     @ObservationIgnored private let translationTransport: any HTTPTransport
@@ -51,6 +55,9 @@ final class Workspace {
     @ObservationIgnored private var liveUpdates: Task<Void, Never>?
     @ObservationIgnored private var regularSync: Task<Void, Never>?
     @ObservationIgnored private var bubbleUpWakeTask: Task<Void, Never>?
+    @ObservationIgnored private var setAsidePrefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var sentRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var lastPrefetchedSetAsideKey: SetAsidePrefetchKey?
     /// Where the app keeps its own data in the account. Not a folder of mail.
     @ObservationIgnored private let dataMailbox: String
     @ObservationIgnored private var mailboxes: [String: Store<MailboxFeature>] = [:]
@@ -59,6 +66,13 @@ final class Workspace {
     @ObservationIgnored private var currentSearch: (query: String, store: Store<SearchFeature>)?
     /// Loaded thread stores kept for The Feed so scrolling back does not re-fetch bodies.
     @ObservationIgnored private var feedThreads: [ThreadRef: Store<ThreadFeature>] = [:]
+    /// Recently opened thread stores kept in an LRU cache so switching between emails is instant.
+    @ObservationIgnored private var recentThreads: [ThreadRef: (store: Store<ThreadFeature>, lastUsed: UInt64)] = [:]
+    @ObservationIgnored private var recentThreadClock: UInt64 = 0
+    /// O(1) revision-keyed memoized indexes so SwiftUI render passes never re-group or re-sort unchanged mailboxes.
+    @ObservationIgnored private var mailboxIndexCache: [String: CachedMailboxIndex] = [:]
+    @ObservationIgnored private var inboxIndexCache: CachedInboxIndex?
+    @ObservationIgnored private var meboxSectionsCache: CachedMeboxSections?
     /// The moves the server has yet to answer for, oldest first.
     @ObservationIgnored private var movesAwaitingAnswer: [PendingMove] = []
     /// Quiet-box mail (The Feed, Paper Trail, Screened Out) this device has asked
@@ -78,11 +92,20 @@ final class Workspace {
         foldersStore: JSONFileStore<FolderAssignments>,
         notificationsStore: JSONFileStore<NotificationRules>,
         visitsStore: JSONFileStore<BoxVisits>,
-        bubbleUpsStore: JSONFileStore<BubbleUpRules>
+        bubbleUpsStore: JSONFileStore<BubbleUpRules>,
+        offlineSetAsideStore: OfflineSetAsideStore,
+        startLiveUpdatesImmediately: Bool = true
     ) {
         self.account = account
         self.directory = directory
-        self.service = service
+        self.offlineSetAsideStore = offlineSetAsideStore
+        let caching = SetAsideCachingMailService(
+            upstream: service,
+            store: offlineSetAsideStore,
+            setAsidePath: directory.path(for: .setAside)
+        )
+        self.cachingService = caching
+        self.service = caching
         self.imageLoader = imageLoader
         self.translation = translation
         self.translationKeys = translationKeys
@@ -106,7 +129,7 @@ final class Workspace {
         )
 
         let document = MailDocumentStore<SyncedState>(
-            service: service,
+            service: caching,
             mailbox: directory.path(forNewFolderNamed: Self.dataFolderName),
             name: "state",
             owner: account.sender
@@ -136,36 +159,65 @@ final class Workspace {
         syncWhenThisMacChanges()
         keepQuietMailRead()
         observeBubbleUpSchedule()
-        regularSync = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: Self.syncInterval)
-                self?.syncNow()
-            }
+        observeSetAsideForOffline()
+        if startLiveUpdatesImmediately {
+            startLiveUpdates()
         }
+    }
 
-        let inboxPath = directory.inbox
-        liveUpdates = Task { [weak self] in
-            var pause = Duration.seconds(5)
-            while !Task.isCancelled {
-                do throws(MailError) {
-                    try await service.waitForChange(in: inboxPath)
-                    pause = .seconds(5)
-                    self?.inbox.send(.refreshRequested)
-                } catch {
-                    // The wait could not continue (network gone, server restarted, or
-                    // simply the periodic re-dial). Back off, then listen again.
-                    try? await Task.sleep(for: pause)
-                    pause = min(pause * 2, .seconds(60))
-                    self?.inbox.send(.refreshRequested)
+    /// Starts (or resumes) the foreground inbox change listener and periodic cross-device sync.
+    /// Idempotent so returning from iOS background always gets a clean listener.
+    func startLiveUpdates() {
+        if regularSync == nil || regularSync?.isCancelled == true {
+            regularSync = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: Self.syncInterval)
+                    guard !Task.isCancelled else { break }
+                    self?.syncNow()
                 }
             }
         }
+
+        if liveUpdates == nil || liveUpdates?.isCancelled == true {
+            let inboxPath = directory.inbox
+            let caching = cachingService
+            liveUpdates = Task { [weak self] in
+                var pause = Duration.seconds(5)
+                while !Task.isCancelled {
+                    do throws(MailError) {
+                        try await caching.waitForChange(in: inboxPath)
+                        guard !Task.isCancelled else { break }
+                        pause = .seconds(5)
+                        self?.inbox.send(.refreshRequested)
+                    } catch {
+                        guard !Task.isCancelled else { break }
+                        // The wait could not continue (network gone, server restarted, or
+                        // simply the periodic re-dial). Back off, then listen again.
+                        try? await Task.sleep(for: pause)
+                        guard !Task.isCancelled else { break }
+                        pause = min(pause * 2, .seconds(60))
+                        self?.inbox.send(.refreshRequested)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cancels long-running foreground polling/IDLE connections cleanly when iOS suspends
+    /// the app so no half-open sockets linger across background sleep.
+    func pauseLiveUpdates() {
+        liveUpdates?.cancel()
+        liveUpdates = nil
+        regularSync?.cancel()
+        regularSync = nil
     }
 
     deinit {
         liveUpdates?.cancel()
         regularSync?.cancel()
         bubbleUpWakeTask?.cancel()
+        setAsidePrefetchTask?.cancel()
+        sentRefreshTask?.cancel()
     }
 
     // MARK: Stores
@@ -214,11 +266,57 @@ final class Workspace {
 
     /// A thread's own state. The view showing the thread keeps it.
     func makeThread(_ thread: ThreadRef) -> Store<ThreadFeature> {
-        Store(
+        let loader: any RemoteImageLoader = isSetAsideThread(thread)
+            ? OfflineSetAsideImageLoader(upstream: imageLoader, store: offlineSetAsideStore)
+            : imageLoader
+        return Store(
             initialState: ThreadFeature.State(thread: thread),
             feature: ThreadFeature(),
-            runEffect: ThreadFeature.effects(service: service, images: imageLoader)
+            runEffect: ThreadFeature.effects(service: service, images: loader)
         )
+    }
+
+    private func isSetAsideThread(_ thread: ThreadRef) -> Bool {
+        guard isSetUp(.setAside) else { return false }
+        let setAsidePath = folderPath(.setAside)
+        return thread.messageIDs.contains { $0.mailbox == setAsidePath }
+    }
+
+    /// Returns an already-loaded thread store if cached (from recent threads or The Feed),
+    /// allowing `ThreadView` to render immediately on frame 1 without a loading flash.
+    func cachedThread(for ref: ThreadRef) -> Store<ThreadFeature>? {
+        if let cached = recentThreads[ref]?.store { return cached }
+        if let feed = feedThreads[ref] { return feed }
+        return nil
+    }
+
+    /// Returns a cached thread store or creates and starts loading one, retaining up to 25
+    /// recent conversations in memory so clicking back and forth between emails is instant.
+    func openThread(for ref: ThreadRef) -> Store<ThreadFeature> {
+        recentThreadClock &+= 1
+        if let existing = recentThreads[ref]?.store {
+            recentThreads[ref] = (existing, recentThreadClock)
+            if case .unavailable = existing.state.content {
+                existing.send(.opened)
+            }
+            return existing
+        }
+        let store: Store<ThreadFeature>
+        if let feed = feedThreads[ref] {
+            store = feed
+            if case .unavailable = store.state.content {
+                store.send(.opened)
+            }
+        } else {
+            store = makeThread(ref)
+            store.send(.opened)
+        }
+        recentThreads[ref] = (store, recentThreadClock)
+        if recentThreads.count > 25,
+           let oldest = recentThreads.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key {
+            recentThreads.removeValue(forKey: oldest)
+        }
+        return store
     }
 
     /// The cached thread store for a card in The Feed, starting its load once so
@@ -267,8 +365,44 @@ final class Workspace {
         Store(
             initialState: ComposeFeature.State(intent: intent, sender: account.sender, draft: draft),
             feature: ComposeFeature(),
-            runEffect: ComposeFeature.effects(service: service)
+            runEffect: ComposeFeature.effects(service: service) { [weak self] mail in
+                await self?.mailSent(mail)
+            }
         )
+    }
+
+    /// Announces delivery and refreshes Sent (with delayed follow-ups when the server
+    /// files Sent copies asynchronously, as Proton Mail Bridge and Gmail do).
+    private func mailSent(_ mail: OutgoingMail) {
+        let recipients = mail.to.isEmpty ? mail.recipients : mail.to
+        let summary: String = switch recipients.count {
+        case 0: ""
+        case 1: recipients[0].displayName
+        default: "\(recipients[0].displayName) +\(recipients.count - 1)"
+        }
+        recentAction.send(.performed(.sent(recipientSummary: summary)))
+
+        let sentPath = directory.path(for: .sent)
+        let allMailPath = directory.path(for: .all)
+        if let sentPath {
+            mailbox(sentPath).send(.refreshRequested)
+        }
+        if let allMailPath, mailboxes[allMailPath] != nil {
+            mailbox(allMailPath).send(.refreshRequested)
+        }
+
+        guard account.serverSavesSentMail, let sentPath else { return }
+        sentRefreshTask?.cancel()
+        sentRefreshTask = Task { [weak self] in
+            for delay in [Duration.seconds(5), Duration.seconds(12)] {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self else { return }
+                self.mailbox(sentPath).send(.refreshRequested)
+                if let allMailPath, self.mailboxes[allMailPath] != nil {
+                    self.mailbox(allMailPath).send(.refreshRequested)
+                }
+            }
+        }
     }
 
     // MARK: Reply Later and Set Aside
@@ -294,7 +428,7 @@ final class Workspace {
         guard isSetUp(folder), !conversation.messages.isEmpty else { return false }
         let path = folderPath(folder)
         if conversation.messageIDs.allSatisfy({ $0.mailbox == path }) { return true }
-        let known = Set(mailbox(path).state.messages.compactMap(\.messageID))
+        let known = mailboxIndex(for: path).messageIDs
         guard !known.isEmpty else { return false }
         return conversation.messages.allSatisfy { message in
             message.id.mailbox == path || message.messageID.map(known.contains) == true
@@ -335,15 +469,6 @@ final class Workspace {
         Set(MailboxDirectory.AppFolder.allCases.map(folderPath)).union([dataMailbox])
     }
 
-    /// Message-IDs of the mail in Reply Later and Set Aside. Where one of those is
-    /// a label rather than a folder (as Proton has them), mail put there is still in
-    /// the inbox too, and has to be kept out of the boxes drawn from it.
-    private var heldForLater: Set<String> {
-        Set(MailboxDirectory.AppFolder.allCases.filter(isSetUp).flatMap { folder in
-            mailbox(folderPath(folder)).state.messages.compactMap(\.messageID)
-        })
-    }
-
     // MARK: HEY's sorting, over IMAP
 
     /// The server mailbox a list is drawn from.
@@ -370,23 +495,36 @@ final class Workspace {
         case .box(let destination): placed(.box(destination))
         case .screener: waitingSenders.map(\.latest)
         case .screenedOut: placed(.screenedOut)
-        case .appFolder, .mailbox: Conversation.group(mailbox(mailboxPath(for: listing)).state.messages.filter { !$0.isAppData })
+        case .appFolder, .mailbox: mailboxIndex(for: mailboxPath(for: listing)).conversations
         }
     }
 
     var meboxSections: MeboxSections {
-        MeboxSections(
-            placed(.box(.mebox)),
-            readThisVisit: navigation.state.readThisVisit,
-            bubbledUp: dueBubbledUpConversations
+        let index = inboxIndex()
+        let readThisVisit = navigation.state.readThisVisit
+        let bubbleUpRevision = bubbleUps.revision
+        let now = bubbleUpClock
+        let key = MeboxSectionsKey(
+            inbox: index.key,
+            readThisVisit: readThisVisit,
+            bubbleUpRevision: bubbleUpRevision,
+            bubbleUpClock: now
         )
+        if let cached = meboxSectionsCache, cached.key == key {
+            return cached.sections
+        }
+        let mebox = index.byPlacement[.box(.mebox)] ?? []
+        let due = computeDueBubbledUpConversations(using: index, now: now)
+        let sections = MeboxSections(mebox, readThisVisit: readThisVisit, bubbledUp: due)
+        meboxSectionsCache = CachedMeboxSections(key: key, sections: sections)
+        return sections
     }
 
     /// Conversations pinned to Set Aside, shown both in the Set Aside list and in the
     /// floating pile at the bottom of Mebox.
     var setAsideConversations: [Conversation] {
         guard isSetUp(.setAside) else { return [] }
-        return conversations(for: .appFolder(.setAside))
+        return mailboxIndex(for: folderPath(.setAside)).conversations
     }
 
     /// Opens a Set Aside conversation directly from the floating pile.
@@ -397,9 +535,8 @@ final class Workspace {
 
     /// Conversations whose Bubble Up time has arrived and whose condition still holds,
     /// ordered most recently due first.
-    private var dueBubbledUpConversations: [Conversation] {
-        guard let rules = bubbleUps.state.rules else { return [] }
-        let now = bubbleUpClock
+    private func computeDueBubbledUpConversations(using index: CachedInboxIndex, now: Date) -> [Conversation] {
+        guard let rules = bubbleUps.state.rules, rules.hasActiveBubbleUps else { return [] }
         var seen = Set<Conversation.ID>()
         var due: [(Conversation, BubbleUp)] = []
 
@@ -411,10 +548,14 @@ final class Workspace {
             }
         }
 
-        consider(placed(.box(.mebox)))
-        consider(Conversation.group(sortableInbox))
-        if isSetUp(.setAside) { consider(conversations(for: .appFolder(.setAside))) }
-        if isSetUp(.replyLater) { consider(conversations(for: .appFolder(.replyLater))) }
+        consider(index.byPlacement[.box(.mebox)] ?? [])
+        consider(index.allSortableConversations)
+        if let setAsidePath = index.key.setAsidePath {
+            consider(mailboxIndex(for: setAsidePath).conversations)
+        }
+        if let replyLaterPath = index.key.replyLaterPath {
+            consider(mailboxIndex(for: replyLaterPath).conversations)
+        }
 
         return due
             .sorted { lhs, rhs in
@@ -451,25 +592,22 @@ final class Workspace {
 
     /// Senders waiting for a yes or no, the most recent to write first.
     var waitingSenders: [WaitingSender] {
-        rules.state.rules?.waitingSenders(in: sortableInbox) ?? []
+        inboxIndex().waitingSenders
     }
 
     /// Mebox's unread conversations, once the inbox has loaded and been sorted.
     /// Nil before that, so "nothing new" is never confused with "not known yet".
     var unseenMeboxConversations: [Conversation]? {
-        guard rules.state.rules != nil, case .loaded = inbox.state.content else { return nil }
-        return placed(.box(.mebox)).filter { !$0.isSeen }
+        inboxIndex().unseenMebox
     }
 
     /// The unread conversations the person asked to be told about: delivered to one
     /// of the boxes, and from a sender or in a conversation that notifications are
     /// on for. Nil until everything that decides it has loaded.
     var unseenToAnnounce: [Conversation]? {
-        guard let rules = rules.state.rules, let asked = notifications.state.rules, case .loaded = inbox.state.content else { return nil }
-        let delivered = sortableInbox.filter { message in
-            if case .box = rules.placement(for: message) { true } else { false }
-        }
-        return Conversation.group(delivered).filter { !$0.isSeen && asked.announces($0) }
+        let index = inboxIndex()
+        guard let asked = notifications.state.rules, let deliveredUnseen = index.deliveredUnseen else { return nil }
+        return deliveredUnseen.filter { asked.announces($0) }
     }
 
     /// The number shown beside a list in the sidebar. Zero shows nothing.
@@ -477,22 +615,134 @@ final class Workspace {
         switch listing {
         case .box(.mebox): unseenMeboxConversations?.count ?? 0
         case .screener: waitingSenders.count
-        case .appFolder: conversations(for: listing).count
+        case .appFolder: hasMailbox(for: listing) ? mailboxIndex(for: mailboxPath(for: listing)).conversations.count : 0
         case .box, .screenedOut, .mailbox: 0
         }
     }
 
     private func placed(_ placement: Placement) -> [Conversation] {
-        rules.state.rules?.conversations(in: sortableInbox, placed: placement) ?? []
+        inboxIndex().byPlacement[placement] ?? []
     }
 
     /// The inbox mail that the boxes and the Screener share out between them.
     private var sortableInbox: [MessageSummary] {
-        let held = heldForLater
-        guard !held.isEmpty else { return inbox.state.messages }
-        return inbox.state.messages.filter { message in
-            message.messageID.map { !held.contains($0) } ?? true
+        inboxIndex().sortableMessages
+    }
+
+    // MARK: Revision-keyed memoized indexes
+
+    private func mailboxIndex(for path: String) -> CachedMailboxIndex {
+        let store = mailbox(path)
+        let revision = store.state.messagesRevision
+        if let cached = mailboxIndexCache[path], cached.revision == revision {
+            return cached
         }
+        let messages = store.state.messages
+        let visible = messages.filter { !$0.isAppData }
+        let conversations = Conversation.group(visible)
+        let messageIDs = Set(messages.compactMap(\.messageID))
+        let byID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let built = CachedMailboxIndex(
+            revision: revision,
+            conversations: conversations,
+            messageIDs: messageIDs,
+            byID: byID
+        )
+        mailboxIndexCache[path] = built
+        return built
+    }
+
+    /// Single-pass memoized partitioning of the inbox across Mebox, The Feed, Paper Trail,
+    /// Screener, and Screened Out. Reading the revision keys registers exact `@Observable`
+    /// dependencies while avoiding repeated grouping/sorting across SwiftUI render passes.
+    private func inboxIndex() -> CachedInboxIndex {
+        let inboxStore = inbox
+        let inboxLoaded: Bool = if case .loaded = inboxStore.state.content { true } else { false }
+        let inboxRev = inboxStore.state.messagesRevision
+        let rulesRev = rules.revision
+        let replyLaterPath = isSetUp(.replyLater) ? folderPath(.replyLater) : nil
+        let replyLaterRev = replyLaterPath.map { mailbox($0).state.messagesRevision } ?? 0
+        let setAsidePath = isSetUp(.setAside) ? folderPath(.setAside) : nil
+        let setAsideRev = setAsidePath.map { mailbox($0).state.messagesRevision } ?? 0
+
+        let key = InboxIndexKey(
+            inboxRevision: inboxRev,
+            inboxLoaded: inboxLoaded,
+            rulesRevision: rulesRev,
+            replyLaterPath: replyLaterPath,
+            replyLaterRevision: replyLaterRev,
+            setAsidePath: setAsidePath,
+            setAsideRevision: setAsideRev
+        )
+        if let cached = inboxIndexCache, cached.key == key {
+            return cached
+        }
+
+        var held = Set<String>()
+        if let replyLaterPath { held.formUnion(mailboxIndex(for: replyLaterPath).messageIDs) }
+        if let setAsidePath { held.formUnion(mailboxIndex(for: setAsidePath).messageIDs) }
+
+        let rawMessages = inboxStore.state.messages
+        let sortable: [MessageSummary] = held.isEmpty
+            ? rawMessages
+            : rawMessages.filter { message in message.messageID.map { !held.contains($0) } ?? true }
+
+        guard let activeRules = rules.state.rules else {
+            let built = CachedInboxIndex(
+                key: key,
+                sortableMessages: sortable,
+                allSortableConversations: [],
+                byPlacement: [:],
+                waitingSenders: [],
+                unseenMebox: nil,
+                deliveredUnseen: nil
+            )
+            inboxIndexCache = built
+            return built
+        }
+
+        var bucketed: [Placement: [MessageSummary]] = [:]
+        var deliveredMessages: [MessageSummary] = []
+        deliveredMessages.reserveCapacity(sortable.count)
+        for message in sortable {
+            let placement = activeRules.placement(for: message)
+            bucketed[placement, default: []].append(message)
+            if case .box = placement {
+                deliveredMessages.append(message)
+            }
+        }
+
+        var byPlacement: [Placement: [Conversation]] = [:]
+        for placement: Placement in [.box(.mebox), .box(.feed), .box(.paperTrail), .screenedOut] {
+            if let bucket = bucketed[placement], !bucket.isEmpty {
+                byPlacement[placement] = Conversation.group(bucket)
+            }
+        }
+
+        let waitingMessages = bucketed[.screener] ?? []
+        let waitingSenders: [WaitingSender] = waitingMessages.isEmpty
+            ? []
+            : activeRules.waitingSenders(in: waitingMessages)
+
+        let allSortable = Conversation.group(sortable)
+        let unseenMebox: [Conversation]? = inboxLoaded
+            ? (byPlacement[.box(.mebox)] ?? []).filter { !$0.isSeen }
+            : nil
+        let deliveredUnseen: [Conversation]? = inboxLoaded
+            ? Conversation.group(deliveredMessages).filter { !$0.isSeen }
+            : nil
+
+        let built = CachedInboxIndex(
+            key: key,
+            sortableMessages: sortable,
+            allSortableConversations: allSortable,
+            byPlacement: byPlacement,
+            waitingSenders: waitingSenders,
+            unseenMebox: unseenMebox,
+            deliveredUnseen: deliveredUnseen
+        )
+        inboxIndexCache = built
+        return built
     }
 
     // MARK: What is on screen
@@ -510,11 +760,54 @@ final class Workspace {
         return selection.isEmpty ? [] : visibleConversations.filter { selection.contains($0.id) }
     }
 
+    /// Whether mobile avatar-tap multi-selection is active.
+    var isBatchSelecting: Bool {
+        navigation.state.isBatchSelecting
+    }
+
+    /// Conversations currently checked in mobile batch-selection mode, in visible list order.
+    var batchSelectedConversations: [Conversation] {
+        let selection = navigation.state.batchSelection
+        return selection.isEmpty ? [] : visibleConversations.filter { selection.contains($0.id) }
+    }
+
+    var allVisibleBatchSelected: Bool {
+        let visible = visibleConversations
+        guard !visible.isEmpty else { return false }
+        let selected = navigation.state.batchSelection
+        return visible.allSatisfy { selected.contains($0.id) }
+    }
+
+    func isBatchSelected(_ conversation: Conversation) -> Bool {
+        navigation.state.batchSelection.contains(conversation.id)
+    }
+
+    func toggleBatchSelection(_ conversation: Conversation) {
+        navigation.send(.batchSelectionToggled(conversation.id))
+    }
+
+    func toggleSelectAllBatch() {
+        let allIDs = Set(visibleConversations.map(\.id))
+        guard !allIDs.isEmpty else { return }
+        if allVisibleBatchSelected {
+            navigation.send(.batchSelectionCleared)
+        } else {
+            navigation.send(.batchSelectionSet(allIDs))
+        }
+    }
+
+    func clearBatchSelection() {
+        navigation.send(.batchSelectionCleared)
+    }
+
     // MARK: Actions
 
     func setSeen(_ seen: Bool, _ conversations: [Conversation]) {
         for (path, ids) in Dictionary(grouping: conversations.flatMap(\.messageIDs), by: \.mailbox) {
             mailbox(path).send(.seenChangeRequested(seen, ids: ids))
+        }
+        if isBatchSelecting {
+            clearBatchSelection()
         }
     }
 
@@ -567,10 +860,12 @@ final class Workspace {
             // First use: the folder has to be made before anything can go into it.
             // The mail is delivered once it is, or once the person picks another.
             appFolders.send(.folderNeeded(folder, path: folderPath(folder), for: ids))
+            if isBatchSelecting { clearBatchSelection() }
             return
         }
         guard let destination = path(for: target) else { return }
         deliver(ids, to: destination)
+        if isBatchSelecting { clearBatchSelection() }
     }
 
     /// Moves messages into a mailbox that exists. Once the server has said they
@@ -628,7 +923,7 @@ final class Workspace {
 
     /// What is known of a message on screen: from its mailbox's list, or from the search.
     private func summary(of id: MessageSummary.ID) -> MessageSummary? {
-        if let listed = mailboxes[id.mailbox]?.state.messages.first(where: { $0.id == id }) { return listed }
+        if mailboxes[id.mailbox] != nil, let listed = mailboxIndex(for: id.mailbox).byID[id] { return listed }
         guard case .found(let conversations) = currentSearch?.store.state.results else { return nil }
         return conversations.lazy.flatMap(\.messages).first { $0.id == id }
     }
@@ -729,6 +1024,9 @@ final class Workspace {
             } catch {
                 return error
             }
+
+        case .sent:
+            return nil
         }
     }
 
@@ -754,10 +1052,160 @@ final class Workspace {
     /// The app is in front again. Another device may have changed things meanwhile,
     /// and a phone that was put away has not been listening for new mail.
     func cameToTheFront() {
+        startLiveUpdates()
         bubbleUpClock = .now
         rescheduleBubbleUpWake()
         syncNow()
         inbox.send(.refreshRequested)
+        if isSetUp(.setAside) {
+            mailbox(folderPath(.setAside)).send(.refreshRequested)
+        }
+        let currentListing = navigation.state.listing
+        if hasMailbox(for: currentListing) {
+            let currentPath = mailboxPath(for: currentListing)
+            if currentPath != directory.inbox && (!isSetUp(.setAside) || currentPath != folderPath(.setAside)) {
+                mailbox(currentPath).send(.refreshRequested)
+            }
+        }
+        if let sentPath = directory.path(for: .sent), mailboxes[sentPath] != nil {
+            mailbox(sentPath).send(.refreshRequested)
+        }
+    }
+
+    /// Whether any Set Aside offline caching or move confirmation is still finishing.
+    var hasPendingBackgroundWork: Bool {
+        if case .saving = offlineSetAsideStatus { return true }
+        return !movesAwaitingAnswer.isEmpty
+    }
+
+    /// Runs a bounded, one-shot mail + state sync suitable for iOS `BGAppRefreshTask` and
+    /// `BGProcessingTask` wakes. Returns `true` if the inbox finished loading cleanly.
+    func performBackgroundRefresh(includeOfflineSetAside: Bool, timeout: Duration) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+
+        // On a cold background launch, let local rule/folder/notification stores load from disk
+        // first so inbox sorting, announcements, and cross-device sync have their baseline state.
+        let metadataDeadline = min(deadline, clock.now + .seconds(2))
+        while syncedState == nil && !Task.isCancelled && clock.now < metadataDeadline {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+
+        guard !Task.isCancelled else { return false }
+
+        bubbleUpClock = .now
+        inbox.send(.refreshRequested)
+        syncNow()
+
+        var refreshedSetAside = false
+        var refreshedReplyLater = false
+        if isSetUp(.setAside) {
+            mailbox(folderPath(.setAside)).send(.refreshRequested)
+            refreshedSetAside = true
+        }
+        if isSetUp(.replyLater) {
+            mailbox(folderPath(.replyLater)).send(.refreshRequested)
+            refreshedReplyLater = true
+        }
+
+        // Wait boundedly for inbox, cross-device state, and app-folder listings to settle.
+        while !Task.isCancelled && clock.now < deadline {
+            if !refreshedSetAside && isSetUp(.setAside) {
+                mailbox(folderPath(.setAside)).send(.refreshRequested)
+                refreshedSetAside = true
+            }
+            if !refreshedReplyLater && isSetUp(.replyLater) {
+                mailbox(folderPath(.replyLater)).send(.refreshRequested)
+                refreshedReplyLater = true
+            }
+
+            let inboxSettled = !inbox.state.isRefreshing && inbox.state.content != .loading
+            let syncSettled = sync.state.status != .running
+            let setAsideSettled = !refreshedSetAside || !mailbox(folderPath(.setAside)).state.isRefreshing
+            let replyLaterSettled = !refreshedReplyLater || !mailbox(folderPath(.replyLater)).state.isRefreshing
+
+            if inboxSettled && syncSettled && setAsideSettled && replyLaterSettled {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+
+        // During longer BGProcessingTask / manual runs, also allow Set Aside offline body prefetching
+        // to finish caching pinned mail before iOS suspends the process.
+        if includeOfflineSetAside && isSetUp(.setAside) && !Task.isCancelled && clock.now < deadline {
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(80))
+            while !Task.isCancelled && clock.now < deadline {
+                if case .saving = offlineSetAsideStatus {
+                    try? await Task.sleep(for: .milliseconds(100))
+                } else {
+                    break
+                }
+            }
+        }
+
+        if case .loaded = inbox.state.content {
+            return true
+        }
+        return false
+    }
+
+    // MARK: Offline Set Aside
+
+    /// Keeps Set Aside summaries and full decrypted message bodies saved on disk for
+    /// offline reading — refreshing on launch and after any Set Aside change.
+    private func observeSetAsideForOffline() {
+        let snapshot: (setUp: Bool, path: String, content: MailboxFeature.Content, revision: UInt64, isRefreshing: Bool) = withObservationTracking {
+            let setUp = isSetUp(.setAside)
+            let path = folderPath(.setAside)
+            guard setUp else {
+                return (false, path, .loading, 0, false)
+            }
+            let store = mailbox(path)
+            return (true, path, store.state.content, store.state.messagesRevision, store.state.isRefreshing)
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeSetAsideForOffline() }
+        }
+
+        let cachingService = self.cachingService
+        let setAsidePath = snapshot.path
+        Task {
+            await cachingService.updateSetAsidePath(setAsidePath)
+        }
+
+        guard snapshot.setUp else {
+            offlineSetAsideStatus = .empty
+            return
+        }
+
+        if case .loading = snapshot.content, !snapshot.isRefreshing {
+            mailbox(setAsidePath).send(.refreshRequested)
+            return
+        }
+
+        guard case .loaded(let loaded) = snapshot.content else { return }
+        let key = SetAsidePrefetchKey(path: setAsidePath, revision: snapshot.revision, hasMore: loaded.hasMore)
+        guard lastPrefetchedSetAsideKey != key else { return }
+        lastPrefetchedSetAsideKey = key
+
+        let messages = loaded.messages
+        let isComplete = !loaded.hasMore
+        let reportStatus: @Sendable (OfflineSetAsideStatus) -> Void = { [weak self] status in
+            guard let workspace = self else { return }
+            Task { @MainActor in
+                workspace.offlineSetAsideStatus = status
+            }
+        }
+        setAsidePrefetchTask?.cancel()
+        setAsidePrefetchTask = Task { [weak self] in
+            let finalStatus = await cachingService.prefetchSetAside(
+                summaries: messages,
+                isComplete: isComplete,
+                onStatus: reportStatus
+            )
+            guard !Task.isCancelled else { return }
+            self?.offlineSetAsideStatus = finalStatus
+        }
     }
 
     /// Brings this Mac and the account into line.
@@ -902,7 +1350,7 @@ final class Workspace {
 
     /// Mail has been moved into a mailbox, so any list of it is out of date.
     /// App folders (Reply Later / Set Aside) are created and refreshed even if never
-    /// opened yet so sidebar badges, the Set Aside pile, and `heldForLater` stay live.
+    /// opened yet so sidebar badges, the Set Aside pile, and inbox filtering stay live.
     private func mailArrived(in path: String) {
         if appFolderPaths.contains(path) {
             mailbox(path).send(.refreshRequested)
@@ -939,10 +1387,11 @@ final class Workspace {
         }
     }
 
-    /// Prints a conversation even if its thread view is not open, reusing any cached feed
-    /// thread or fetching the required messages from the server on demand.
+    /// Prints a conversation even if its thread view is not open, reusing any cached thread
+    /// or fetching the required messages from the server on demand.
     func printConversation(_ conversation: Conversation, scope: MailExport.PrintScope) {
-        if case .loaded(let loaded) = feedThreads[ThreadRef(conversation)]?.state.content {
+        if let cached = cachedThread(for: ThreadRef(conversation)),
+           case .loaded(let loaded) = cached.state.content {
             printLoadedThread(loaded, subject: conversation.subject, scope: scope)
             return
         }
@@ -984,7 +1433,8 @@ final class Workspace {
             downloadOriginal(existing)
             return
         }
-        if case .loaded(let cached) = feedThreads[ThreadRef(conversation)]?.state.content,
+        if let cachedStore = cachedThread(for: ThreadRef(conversation)),
+           case .loaded(let cached) = cachedStore.state.content,
            let existing = cached.messages.first(where: { $0.id == messageID }) {
             downloadOriginal(existing)
             return
@@ -1013,7 +1463,9 @@ final class Workspace {
         let readyMessages: [FullMessage]?
         if let loaded, !loaded.messages.isEmpty {
             readyMessages = loaded.messages
-        } else if case .loaded(let cached) = feedThreads[ThreadRef(conversation)]?.state.content, !cached.messages.isEmpty {
+        } else if let cachedStore = cachedThread(for: ThreadRef(conversation)),
+                  case .loaded(let cached) = cachedStore.state.content,
+                  !cached.messages.isEmpty {
             readyMessages = cached.messages
         } else {
             readyMessages = nil
@@ -1048,61 +1500,11 @@ final class Workspace {
     }
 
     private func preparePrintMessages(_ targets: [FullMessage], from loaded: ThreadFeature.Loaded) async -> [MailPrintMessage] {
-        var prepared: [MailPrintMessage] = []
-        prepared.reserveCapacity(targets.count)
-        for message in targets {
-            let shownAsSent = loaded.shownAsSent.contains(message.id)
-            if shownAsSent {
-                prepared.append(MailPrintMessage(
-                    summary: message.summary,
-                    bodyHTML: message.html,
-                    attachments: message.attachments,
-                    isShownAsSent: true
-                ))
-            } else {
-                let body = loaded.bodies[message.id] ?? MailBodyProtector.protect(message.html)
-                let images = await fetchSharedImages(for: body, existing: loaded.images(in: message.id))
-                prepared.append(MailPrintMessage(
-                    summary: message.summary,
-                    bodyHTML: body.htmlForPrinting(loadedImages: images),
-                    attachments: message.attachments,
-                    isShownAsSent: false
-                ))
-            }
-        }
-        return prepared
-    }
-
-    /// Returns already-loaded images plus any un-fetched shared (`looksShared`) images so
-    /// folded messages in a printed thread include their non-tracking graphics without
-    /// ever touching private/tracked remote images.
-    private func fetchSharedImages(for body: ProtectedBody, existing: [Int: ImageLoad]) async -> [Int: RemoteImage] {
-        var resolved: [Int: RemoteImage] = [:]
-        for (index, state) in existing {
-            if case .loaded(let image) = state {
-                resolved[index] = image
-            }
-        }
-
-        let toFetch: [(Int, URL)] = body.images.enumerated().compactMap { index, held in
-            guard held.looksShared, resolved[index] == nil else { return nil }
-            return (index, held.url)
-        }
-        guard !toFetch.isEmpty else { return resolved }
-
-        let loader = imageLoader
-        await withTaskGroup(of: (Int, RemoteImage?).self) { group in
-            for (index, url) in toFetch {
-                group.addTask {
-                    let fetched = try? await loader.image(at: url)
-                    return (index, fetched)
-                }
-            }
-            for await (index, image) in group {
-                if let image { resolved[index] = image }
-            }
-        }
-        return resolved
+        let usesOfflineImages = isSetUp(.setAside) && targets.contains { $0.id.mailbox == folderPath(.setAside) }
+        let loader: any RemoteImageLoader = usesOfflineImages
+            ? OfflineSetAsideImageLoader(upstream: imageLoader, store: offlineSetAsideStore)
+            : imageLoader
+        return await MailPrintController.prepareMessages(targets, from: loaded, imageLoader: loader)
     }
 
     // MARK: Problems saving
@@ -1140,4 +1542,49 @@ private struct PendingMove {
 @MainActor
 private final class Owner {
     weak var workspace: Workspace?
+}
+
+private struct CachedMailboxIndex {
+    let revision: UInt64
+    let conversations: [Conversation]
+    let messageIDs: Set<String>
+    let byID: [MessageSummary.ID: MessageSummary]
+}
+
+private struct InboxIndexKey: Equatable {
+    let inboxRevision: UInt64
+    let inboxLoaded: Bool
+    let rulesRevision: UInt64
+    let replyLaterPath: String?
+    let replyLaterRevision: UInt64
+    let setAsidePath: String?
+    let setAsideRevision: UInt64
+}
+
+private struct CachedInboxIndex {
+    let key: InboxIndexKey
+    let sortableMessages: [MessageSummary]
+    let allSortableConversations: [Conversation]
+    let byPlacement: [Placement: [Conversation]]
+    let waitingSenders: [WaitingSender]
+    let unseenMebox: [Conversation]?
+    let deliveredUnseen: [Conversation]?
+}
+
+private struct MeboxSectionsKey: Equatable {
+    let inbox: InboxIndexKey
+    let readThisVisit: Set<Conversation.ID>
+    let bubbleUpRevision: UInt64
+    let bubbleUpClock: Date
+}
+
+private struct CachedMeboxSections {
+    let key: MeboxSectionsKey
+    let sections: MeboxSections
+}
+
+private struct SetAsidePrefetchKey: Equatable {
+    let path: String
+    let revision: UInt64
+    let hasMore: Bool
 }

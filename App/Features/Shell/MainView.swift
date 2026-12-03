@@ -32,6 +32,9 @@ struct MainView: View {
         } content: {
             ConversationColumn(workspace: workspace)
                 .navigationSplitViewColumnWidth(min: 300, ideal: 360, max: isFeedStream ? nil : 520)
+                #if !os(macOS)
+                .navigationBarBackButtonHidden(workspace.isBatchSelecting)
+                #endif
                 .toolbar { composeToolbar }
         } detail: {
             DetailColumn(workspace: workspace)
@@ -117,7 +120,9 @@ extension MainView {
         #if os(macOS)
         ToolbarItem(placement: .primaryAction) { composeButton }
         #else
-        if #available(iOS 26.0, *), widthClass == .compact {
+        if workspace.isBatchSelecting {
+            batchSelectionToolbar
+        } else if #available(iOS 26.0, *), widthClass == .compact {
             DefaultToolbarItem(kind: .search, placement: .bottomBar)
             ToolbarSpacer(.fixed, placement: .bottomBar)
             ToolbarItem(placement: .bottomBar) { composeButton }
@@ -127,6 +132,75 @@ extension MainView {
         #endif
     }
 
+    #if !os(macOS)
+    @ToolbarContentBuilder
+    private var batchSelectionToolbar: some ToolbarContent {
+        let batch = workspace.batchSelectedConversations
+        let allSeen = !batch.isEmpty && batch.allSatisfy(\.isSeen)
+
+        ToolbarItem(placement: .topBarLeading) {
+            Button(workspace.allVisibleBatchSelected ? "Deselect All" : "Select All") {
+                workspace.toggleSelectAllBatch()
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("Done") {
+                workspace.clearBatchSelection()
+            }
+            .fontWeight(.semibold)
+        }
+
+        ToolbarItemGroup(placement: .bottomBar) {
+            if workspace.path(for: .role(.archive)) != nil {
+                Button("Archive", systemImage: "archivebox") {
+                    workspace.move(batch, to: .role(.archive))
+                }
+                .disabled(!workspace.canMove(batch, to: .role(.archive)))
+            }
+            if workspace.path(for: .role(.trash)) != nil {
+                Button("Trash", systemImage: "trash") {
+                    workspace.move(batch, to: .role(.trash))
+                }
+                .disabled(!workspace.canMove(batch, to: .role(.trash)))
+            }
+        }
+
+        if #available(iOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .bottomBar)
+        }
+
+        ToolbarItemGroup(placement: .bottomBar) {
+            Button("Reply Later", systemImage: "clock") {
+                workspace.move(batch, to: .appFolder(.replyLater))
+            }
+            .disabled(!workspace.canMove(batch, to: .appFolder(.replyLater)))
+
+            Button("Set Aside", systemImage: "pin") {
+                workspace.move(batch, to: .appFolder(.setAside))
+            }
+            .disabled(!workspace.canMove(batch, to: .appFolder(.setAside)))
+
+            Button(allSeen ? "Mark Unseen" : "Mark Seen", systemImage: allSeen ? "envelope.badge" : "envelope.open") {
+                workspace.setSeen(!allSeen, batch)
+            }
+            .disabled(batch.isEmpty)
+        }
+
+        if #available(iOS 26.0, *) {
+            ToolbarSpacer(.flexible, placement: .bottomBar)
+        } else {
+            ToolbarItem(placement: .bottomBar) { Spacer() }
+        }
+
+        ToolbarItem(placement: .bottomBar) {
+            Menu("More", systemImage: "ellipsis") {
+                ConversationMenu(workspace: workspace, conversations: batch)
+            }
+            .disabled(batch.isEmpty)
+        }
+    }
+    #endif
+
     /// Whether a bottom floating pill (the thread action dock or Mebox's Set Aside pile)
     /// is visible so the Undo notice should float clearly above it.
     private var showsFloatingBottomChrome: Bool {
@@ -135,6 +209,7 @@ extension MainView {
         let hasSetAsidePile = navigation.state.search == nil
             && navigation.state.listing == .box(.mebox)
             && !workspace.setAsideConversations.isEmpty
+            && !workspace.isBatchSelecting
         return hasThreadDock || hasSetAsidePile
     }
 
@@ -148,6 +223,7 @@ extension MainView {
             let hasSetAsidePile = navigation.state.search == nil
                 && navigation.state.listing == .box(.mebox)
                 && !workspace.setAsideConversations.isEmpty
+                && !workspace.isBatchSelecting
             return hasSetAsidePile ? 124 : 62
         }
         return showsFloatingBottomChrome ? 78 : 18
@@ -196,7 +272,13 @@ private struct DetailColumn: View {
         let selected = workspace.selectedConversations
         let isCollapsedFeed = isFeed && selected.isEmpty
         Group {
-            if selected.count > 1 {
+            if workspace.isBatchSelecting {
+                let count = workspace.batchSelectedConversations.count
+                ContentUnavailableView(
+                    count == 1 ? "1 Conversation Selected" : "\(count) Conversations Selected",
+                    systemImage: "checkmark.circle"
+                )
+            } else if selected.count > 1 {
                 ContentUnavailableView("\(selected.count) Conversations Selected", systemImage: "square.stack")
             } else if let conversation = selected.first {
                 // Mail still in the Screener stays unread, so it arrives as new if
@@ -228,7 +310,7 @@ private struct DetailColumn: View {
                 ConversationToolbar(workspace: workspace, conversations: selected)
             }
             #else
-            if !(isFeed && selected.isEmpty) {
+            if !(isFeed && selected.isEmpty) && !workspace.isBatchSelecting {
                 ConversationToolbar(workspace: workspace, conversations: selected)
             }
             #endif

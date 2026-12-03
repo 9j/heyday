@@ -34,8 +34,8 @@ struct SearchResultsList: View {
                 ConversationList(sections: [.init(title: nil, conversations: conversations)], workspace: workspace) {}
             }
         }
-        .navigationTitle("Search")
-        .subtitled("“\(query)”")
+        .navigationTitle(workspace.isBatchSelecting ? "\(workspace.batchSelectedConversations.count) Selected" : "Search")
+        .subtitled(workspace.isBatchSelecting ? "" : "“\(query)”")
         .task(id: query) {
             store.send(.opened)
         }

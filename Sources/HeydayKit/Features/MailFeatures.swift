@@ -9,23 +9,41 @@ public struct MailboxFeature: Feature {
     public static let pageSize = 150
 
     public struct State: Equatable, Sendable {
+        /// Explicit finite state for mailbox refresh coalescing: at most one refresh runs
+        /// on the wire at a time, and any burst of refresh requests while loading coalesces
+        /// into a single follow-up refresh once the current one finishes.
+        fileprivate enum RefreshState: Equatable, Sendable {
+            case idle
+            case loading
+            case loadingAndQueued
+        }
+
         public let mailbox: String
         public var content: Content = .loading
-        /// How many readings of the mailbox the server has yet to answer.
-        fileprivate var loadsInFlight = 0
+        fileprivate var refreshState: RefreshState = .idle
         /// The most recent change the server refused, shown until dismissed.
         public var failedAction: MailError?
+        /// Monotonically increases only when the visible message list or loading state
+        /// actually changes, so memoized conversation indexes skip no-op refreshes.
+        public fileprivate(set) var messagesRevision: UInt64 = 0
 
         public init(mailbox: String) {
             self.mailbox = mailbox
         }
 
         /// Whether the mailbox is being read again and the answer has yet to come.
-        public var isRefreshing: Bool { loadsInFlight > 0 }
+        public var isRefreshing: Bool { refreshState != .idle }
 
         /// The loaded messages, newest first. Empty until the first page arrives.
         public var messages: [MessageSummary] {
             if case .loaded(let loaded) = content { loaded.messages } else { [] }
+        }
+
+        public static func == (lhs: State, rhs: State) -> Bool {
+            lhs.mailbox == rhs.mailbox
+                && lhs.content == rhs.content
+                && lhs.refreshState == rhs.refreshState
+                && lhs.failedAction == rhs.failedAction
         }
     }
 
@@ -75,19 +93,31 @@ public struct MailboxFeature: Feature {
     public func reduce(_ state: inout State, _ event: Event) -> [Effect] {
         switch event {
         case .refreshRequested:
-            if case .unavailable = state.content { state.content = .loading }
-            return [reload(&state)]
+            if case .unavailable = state.content {
+                state.content = .loading
+                state.messagesRevision &+= 1
+            }
+            return scheduleRefresh(&state)
 
         case .pageLoaded(.success(let page)):
-            state.loadsInFlight -= 1
-            state.content = .loaded(Loaded(messages: page.messages, hasMore: page.hasMore))
-            return []
+            let unchanged: Bool = if case .loaded(let existing) = state.content {
+                existing.messages == page.messages && existing.hasMore == page.hasMore && existing.paging == .idle
+            } else {
+                false
+            }
+            if !unchanged {
+                state.content = .loaded(Loaded(messages: page.messages, hasMore: page.hasMore))
+                state.messagesRevision &+= 1
+            }
+            return finishRefresh(&state)
 
         case .pageLoaded(.failure(let error)):
-            state.loadsInFlight -= 1
             // A failed refresh leaves what is already on screen alone.
-            if case .loading = state.content { state.content = .unavailable(error) }
-            return []
+            if case .loading = state.content {
+                state.content = .unavailable(error)
+                state.messagesRevision &+= 1
+            }
+            return finishRefresh(&state)
 
         case .moreRequested:
             guard case .loaded(var loaded) = state.content, loaded.hasMore, loaded.paging != .loadingMore,
@@ -102,9 +132,11 @@ public struct MailboxFeature: Feature {
             switch result {
             case .success(let page):
                 let known = Set(loaded.messages.map(\.id))
-                loaded.messages += page.messages.filter { !known.contains($0.id) }
+                let appended = page.messages.filter { !known.contains($0.id) }
+                loaded.messages += appended
                 loaded.hasMore = page.hasMore
                 loaded.paging = .idle
+                if !appended.isEmpty { state.messagesRevision &+= 1 }
             case .failure(let error):
                 loaded.paging = .failed(error)
             }
@@ -117,10 +149,17 @@ public struct MailboxFeature: Feature {
             // Show the result at once; `seenChangeFinished` reloads if the server disagrees.
             if case .loaded(var loaded) = state.content {
                 let changing = Set(ids)
+                var modified = false
                 for index in loaded.messages.indices where changing.contains(loaded.messages[index].id) {
-                    loaded.messages[index].isSeen = seen
+                    if loaded.messages[index].isSeen != seen {
+                        loaded.messages[index].isSeen = seen
+                        modified = true
+                    }
                 }
-                state.content = .loaded(loaded)
+                if modified {
+                    state.content = .loaded(loaded)
+                    state.messagesRevision &+= 1
+                }
             }
             return [.setSeen(seen, ids: ids)]
 
@@ -129,8 +168,12 @@ public struct MailboxFeature: Feature {
             guard !ids.isEmpty, destination != state.mailbox else { return [] }
             if case .loaded(var loaded) = state.content {
                 let leaving = Set(ids)
+                let before = loaded.messages.count
                 loaded.messages.removeAll { leaving.contains($0.id) }
-                state.content = .loaded(loaded)
+                if loaded.messages.count != before {
+                    state.content = .loaded(loaded)
+                    state.messagesRevision &+= 1
+                }
             }
             return [.move(ids: ids, to: destination)]
 
@@ -143,11 +186,11 @@ public struct MailboxFeature: Feature {
         case .moveFinished(let destination, .failure(let error)):
             // The list was changed ahead of the server's answer; put back what is true.
             state.failedAction = error
-            return [.reportMove(to: destination, succeeded: false), reload(&state)]
+            return [.reportMove(to: destination, succeeded: false)] + scheduleRefresh(&state)
 
         case .seenChangeFinished(.failure(let error)):
             state.failedAction = error
-            return [reload(&state)]
+            return scheduleRefresh(&state)
 
         case .failedActionDismissed:
             state.failedAction = nil
@@ -155,11 +198,28 @@ public struct MailboxFeature: Feature {
         }
     }
 
-    /// Reads the mailbox again, as far back as is already on screen so that nothing
-    /// loaded vanishes. Each reading is counted until its page comes back.
-    private func reload(_ state: inout State) -> Effect {
-        state.loadsInFlight += 1
-        return .load(mailbox: state.mailbox, limit: max(Self.pageSize, state.messages.count))
+    /// Starts a refresh if idle, or coalesces burst refresh requests into a single queued
+    /// follow-up so duplicate IMAP reads never pile up concurrently.
+    private func scheduleRefresh(_ state: inout State) -> [Effect] {
+        switch state.refreshState {
+        case .idle:
+            state.refreshState = .loading
+            return [.load(mailbox: state.mailbox, limit: max(Self.pageSize, state.messages.count))]
+        case .loading, .loadingAndQueued:
+            state.refreshState = .loadingAndQueued
+            return []
+        }
+    }
+
+    private func finishRefresh(_ state: inout State) -> [Effect] {
+        switch state.refreshState {
+        case .idle, .loading:
+            state.refreshState = .idle
+            return []
+        case .loadingAndQueued:
+            state.refreshState = .loading
+            return [.load(mailbox: state.mailbox, limit: max(Self.pageSize, state.messages.count))]
+        }
     }
 
     /// - Parameter onMoveAnswered: called with a destination mailbox's path once the
@@ -377,11 +437,11 @@ public struct ThreadFeature: Feature {
         /// choice lasts while the conversation is open.
         public var shownAsSent: Set<MessageSummary.ID> = []
 
-        public init(messages: [FullMessage]) {
+        public init(messages: [FullMessage], bodies: [MessageSummary.ID: ProtectedBody]? = nil) {
             self.messages = messages
             // A thread opens on its newest message with the earlier ones folded.
             expanded = Set(messages.last.map { [$0.id] } ?? [])
-            bodies = Dictionary(messages.map { ($0.id, MailBodyProtector.protect($0.html)) }) { first, _ in first }
+            self.bodies = bodies ?? Dictionary(messages.map { ($0.id, MailBodyProtector.protect($0.html)) }) { first, _ in first }
         }
 
         /// The state of one message's images, by their position in its body.
@@ -393,6 +453,8 @@ public struct ThreadFeature: Feature {
     public enum Event: Sendable {
         case opened
         case loaded(Result<[FullMessage], MailError>)
+        /// Messages whose bodies have already been protected off the main actor.
+        case loadedPrepared([FullMessage], bodies: [MessageSummary.ID: ProtectedBody])
         case messageToggled(MessageSummary.ID)
         /// The person asked to see one held-back image.
         case imageRequested(ImageRef)
@@ -419,6 +481,11 @@ public struct ThreadFeature: Feature {
             return [.load(state.thread.messageIDs)]
         case .loaded(.success(let messages)):
             var loaded = Loaded(messages: messages)
+            let effects = Self.startFetching(loaded.expanded.flatMap { Self.sharedImages(of: $0, in: loaded) }, in: &loaded)
+            state.content = .loaded(loaded)
+            return effects
+        case .loadedPrepared(let messages, let bodies):
+            var loaded = Loaded(messages: messages, bodies: bodies)
             let effects = Self.startFetching(loaded.expanded.flatMap { Self.sharedImages(of: $0, in: loaded) }, in: &loaded)
             state.content = .loaded(loaded)
             return effects
@@ -494,7 +561,16 @@ public struct ThreadFeature: Feature {
         { effect, send in
             switch effect {
             case .load(let ids):
-                await send(.loaded(await outcome { () throws(MailError) in try await service.messages(ids) }))
+                switch await outcome(of: { () throws(MailError) in try await service.messages(ids) }) {
+                case .success(let messages):
+                    guard !Task.isCancelled else { return }
+                    let bodies = await protectBodies(messages)
+                    guard !Task.isCancelled else { return }
+                    await send(.loadedPrepared(messages, bodies: bodies))
+                case .failure(let error):
+                    guard !Task.isCancelled else { return }
+                    await send(.loaded(.failure(error)))
+                }
             case .fetchImage(let ref, let url):
                 let result: Result<RemoteImage, ImageLoadError>
                 do throws(ImageLoadError) {
@@ -502,8 +578,30 @@ public struct ThreadFeature: Feature {
                 } catch {
                     result = .failure(error)
                 }
+                guard !Task.isCancelled else { return }
                 await send(.imageFetched(ref, result))
             }
+        }
+    }
+
+    /// Runs `MailBodyProtector.protect` off the main actor (in parallel for multi-message
+    /// threads) so opening a thread never stalls UI rendering.
+    private static func protectBodies(_ messages: [FullMessage]) async -> [MessageSummary.ID: ProtectedBody] {
+        guard messages.count > 1 else {
+            return Dictionary(messages.map { ($0.id, MailBodyProtector.protect($0.html)) }) { first, _ in first }
+        }
+        return await withTaskGroup(of: (MessageSummary.ID, ProtectedBody).self) { group in
+            for message in messages {
+                group.addTask {
+                    (message.id, MailBodyProtector.protect(message.html))
+                }
+            }
+            var result: [MessageSummary.ID: ProtectedBody] = [:]
+            result.reserveCapacity(messages.count)
+            for await (id, body) in group {
+                if result[id] == nil { result[id] = body }
+            }
+            return result
         }
     }
 }

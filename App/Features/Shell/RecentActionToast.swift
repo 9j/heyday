@@ -176,6 +176,14 @@ extension Workspace {
                 spoken: "Scheduled Bubble Up for \(when)",
                 undoName: "Bubble Up"
             )
+        case .sent(let recipientSummary):
+            let title = recipientSummary.isEmpty ? "Sent" : "Sent to \(recipientSummary)"
+            return ActionPresentation(
+                title: title,
+                symbol: "paperplane.fill",
+                spoken: title,
+                undoName: ""
+            )
         }
     }
 

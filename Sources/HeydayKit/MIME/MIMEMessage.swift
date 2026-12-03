@@ -1,7 +1,7 @@
 import Foundation
 
 /// A file carried by a message.
-public struct Attachment: Identifiable, Hashable, Sendable {
+public struct Attachment: Identifiable, Codable, Hashable, Sendable {
     public let id: Int
     public let filename: String
     public let mimeType: String
@@ -106,6 +106,12 @@ public struct MIMEMessage: Sendable, Equatable {
         }
     }
 
+    private static let crlf2 = Data("\r\n\r\n".utf8)
+    private static let lf2 = Data("\n\n".utf8)
+    private static let crlf = Data("\r\n".utf8)
+    private static let lf = Data("\n".utf8)
+    private static let doubleDash = Data("--".utf8)
+
     /// The pieces between `--boundary` lines. A body that ends before the closing
     /// boundary still yields the pieces that are there.
     static func parts(of body: Data, boundary: String) -> [Data] {
@@ -120,7 +126,7 @@ public struct MIMEMessage: Sendable, Equatable {
                 if let start = partStart {
                     parts.append(trimmingLineBreak(body[start..<range.lowerBound]))
                 }
-                let isClosing = body[range.upperBound...].starts(with: Data("--".utf8))
+                let isClosing = body[range.upperBound...].starts(with: doubleDash)
                 if isClosing {
                     partStart = nil
                     break
@@ -143,14 +149,15 @@ public struct MIMEMessage: Sendable, Equatable {
 
     /// Splits a message or part at the blank line after its headers.
     static func splitHeaders(_ data: Data) -> (headers: Data, body: Data) {
-        for separator in ["\r\n\r\n", "\n\n"] {
-            if let range = data.range(of: Data(separator.utf8)) {
-                return (Data(data[..<range.lowerBound]), Data(data[range.upperBound...]))
-            }
+        if let range = data.range(of: crlf2) {
+            return (Data(data[..<range.lowerBound]), Data(data[range.upperBound...]))
+        }
+        if let range = data.range(of: lf2) {
+            return (Data(data[..<range.lowerBound]), Data(data[range.upperBound...]))
         }
         // No blank line: a part with no headers starts with one; otherwise it is all headers.
-        if data.starts(with: Data("\r\n".utf8)) { return (Data(), Data(data.dropFirst(2))) }
-        if data.starts(with: Data("\n".utf8)) { return (Data(), Data(data.dropFirst(1))) }
+        if data.starts(with: crlf) { return (Data(), Data(data.dropFirst(2))) }
+        if data.starts(with: lf) { return (Data(), Data(data.dropFirst(1))) }
         return (data, Data())
     }
 
@@ -168,18 +175,29 @@ enum TransferEncoding {
     static func decode(_ data: Data, as encoding: String) -> Data {
         switch encoding {
         case "base64":
-            // Drop anything past the last complete group, so a body cut short still decodes.
-            let characters = data.filter { byte in
-                switch byte {
-                case UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "a")...UInt8(ascii: "z"),
-                     UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "+"), UInt8(ascii: "/"), UInt8(ascii: "="):
-                    true
-                default:
-                    false
+            // Fast path: complete base64 decodes directly via Foundation's SIMD decoder
+            // without an intermediate byte-filter copy.
+            if let decoded = Data(base64Encoded: data, options: .ignoreUnknownCharacters) {
+                return decoded
+            }
+            // Truncated preview fallback: drop any trailing partial 4-character quantum.
+            var cleaned = Data(capacity: data.count)
+            data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                let count = raw.count
+                for i in 0..<count {
+                    let b = base[i]
+                    if (b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z"))
+                        || (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z"))
+                        || (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
+                        || b == UInt8(ascii: "+") || b == UInt8(ascii: "/") || b == UInt8(ascii: "=") {
+                        cleaned.append(b)
+                    }
                 }
             }
-            let whole = characters.prefix(characters.count - characters.count % 4)
-            return Data(base64Encoded: Data(whole)) ?? Data()
+            let validCount = cleaned.count - (cleaned.count % 4)
+            guard validCount > 0 else { return Data() }
+            return Data(base64Encoded: cleaned.prefix(validCount)) ?? Data()
         case "quoted-printable":
             return decodeQuotedPrintable(data)
         default:
@@ -189,28 +207,42 @@ enum TransferEncoding {
 
     static func decodeQuotedPrintable(_ data: Data) -> Data {
         var output = Data(capacity: data.count)
-        var index = data.startIndex
-        while index < data.endIndex {
-            let byte = data[index]
-            guard byte == UInt8(ascii: "=") else {
-                output.append(byte)
-                index = data.index(after: index)
-                continue
-            }
-            let rest = data[data.index(after: index)...]
-            if rest.starts(with: Data("\r\n".utf8)) {
-                index = data.index(index, offsetBy: 3) // soft line break
-            } else if rest.first == UInt8(ascii: "\n") {
-                index = data.index(index, offsetBy: 2)
-            } else if rest.count >= 2, let value = UInt8(String(decoding: rest.prefix(2), as: UTF8.self), radix: 16) {
-                output.append(value)
-                index = data.index(index, offsetBy: 3)
-            } else {
-                output.append(byte) // a stray "=", or the text was cut off here
-                index = data.index(after: index)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let count = raw.count
+            var i = 0
+            while i < count {
+                let byte = base[i]
+                guard byte == UInt8(ascii: "=") else {
+                    output.append(byte)
+                    i += 1
+                    continue
+                }
+                if i + 2 < count, base[i + 1] == UInt8(ascii: "\r"), base[i + 2] == UInt8(ascii: "\n") {
+                    i += 3 // soft line break CRLF
+                } else if i + 1 < count, base[i + 1] == UInt8(ascii: "\n") {
+                    i += 2 // soft line break LF
+                } else if i + 2 < count,
+                          let hi = hexNibble(base[i + 1]),
+                          let lo = hexNibble(base[i + 2]) {
+                    output.append((hi << 4) | lo)
+                    i += 3
+                } else {
+                    output.append(byte) // stray "=" or truncated preview
+                    i += 1
+                }
             }
         }
         return output
+    }
+
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): byte - UInt8(ascii: "0")
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): byte - UInt8(ascii: "A") + 10
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): byte - UInt8(ascii: "a") + 10
+        default: nil
+        }
     }
 
     /// Base64 in 76-column lines, for a part being sent.

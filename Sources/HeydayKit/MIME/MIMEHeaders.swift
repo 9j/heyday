@@ -225,37 +225,201 @@ enum AddressList {
 /// RFC 5322 dates: `Wed, 25 Nov 2026 16:32:37 +0900 (KST)`.
 enum MailDate {
     static func parse(_ value: String) -> Date? {
-        // A trailing comment names the zone a second time; the offset is what counts.
-        let trimmed = value.replacing(/\s*\([^)]*\)\s*$/, with: "").trimmingCharacters(in: .whitespaces)
-        for format in formats {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = format
-            if let date = formatter.date(from: trimmed) { return date }
+        // Strip optional trailing parenthesised comment such as `(KST)` without regex overhead.
+        var slice = value[...]
+        if let open = slice.lastIndex(of: "("),
+           let close = slice.lastIndex(of: ")"),
+           open < close,
+           slice[slice.index(after: close)...].allSatisfy(\.isWhitespace) {
+            slice = slice[..<open]
         }
-        return nil
+        let trimmed = slice.trimmingCharacters(in: .whitespaces)
+        if let fast = parseFastRFC5322(trimmed) {
+            return fast
+        }
+        return fallbackLock.withLock {
+            for formatter in fallbackFormatters {
+                if let date = formatter.date(from: trimmed) { return date }
+            }
+            return nil
+        }
     }
 
     /// IMAP's own date form, as in `INTERNALDATE " 7-Jul-2026 02:44:25 +0900"`.
     static func parseInternal(_ value: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "d-MMM-yyyy HH:mm:ss Z"
-        return formatter.date(from: value.trimmingCharacters(in: .whitespaces))
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        if let fast = parseFastInternal(trimmed) {
+            return fast
+        }
+        return fallbackLock.withLock {
+            internalFallbackFormatter.date(from: trimmed)
+        }
     }
 
     static func format(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "EEE, d MMM yyyy HH:mm:ss Z"
-        return formatter.string(from: date)
+        fallbackLock.withLock {
+            outputFormatter.string(from: date)
+        }
     }
 
-    private static let formats = [
+    // MARK: Zero-allocation fast paths
+
+    /// Parses `d-MMM-yyyy HH:mm:ss ±HHMM` directly without allocating a `DateFormatter`.
+    private static func parseFastInternal(_ text: String) -> Date? {
+        // Split on space into date (`d-MMM-yyyy`), time (`HH:mm:ss`), and offset (`+0900`).
+        let parts = text.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count == 3 else { return nil }
+        let dateParts = parts[0].split(separator: "-")
+        guard dateParts.count == 3,
+              let day = parseASCIIInt(dateParts[0]),
+              let month = monthNumber(dateParts[1]),
+              let year = parseASCIIInt(dateParts[2]),
+              let (hour, minute, second) = parseTime(parts[1]),
+              let tzOffset = parseTimezoneOffset(parts[2])
+        else { return nil }
+        return epochDate(year: year, month: month, day: day, hour: hour, minute: minute, second: second, tzOffsetSeconds: tzOffset)
+    }
+
+    /// Parses `[EEE,] d MMM yyyy HH:mm[:ss] (±HHMM|zone)` directly without `DateFormatter`.
+    private static func parseFastRFC5322(_ text: String) -> Date? {
+        var rest = text[...]
+        if let comma = rest.firstIndex(of: ",") {
+            rest = rest[rest.index(after: comma)...]
+        }
+        let tokens = rest.split(whereSeparator: \.isWhitespace)
+        guard tokens.count == 5,
+              let day = parseASCIIInt(tokens[0]),
+              let month = monthNumber(tokens[1]),
+              let rawYear = parseASCIIInt(tokens[2]),
+              let (hour, minute, second) = parseTime(tokens[3]),
+              let tzOffset = parseTimezoneOffset(tokens[4])
+        else { return nil }
+        let year: Int = switch rawYear {
+        case 0...49: 2000 + rawYear
+        case 50...99: 1900 + rawYear
+        default: rawYear
+        }
+        return epochDate(year: year, month: month, day: day, hour: hour, minute: minute, second: second, tzOffsetSeconds: tzOffset)
+    }
+
+    private static func parseTime(_ token: Substring) -> (Int, Int, Int)? {
+        let parts = token.split(separator: ":")
+        guard parts.count == 2 || parts.count == 3,
+              let hour = parseASCIIInt(parts[0]),
+              let minute = parseASCIIInt(parts[1])
+        else { return nil }
+        let second = parts.count == 3 ? parseASCIIInt(parts[2]) : 0
+        guard let second else { return nil }
+        return (hour, minute, second)
+    }
+
+    private static func parseTimezoneOffset(_ token: Substring) -> Int? {
+        let bytes = Array(token.utf8)
+        if bytes.count == 5, (bytes[0] == UInt8(ascii: "+") || bytes[0] == UInt8(ascii: "-")),
+           let h1 = asciiDigit(bytes[1]), let h2 = asciiDigit(bytes[2]),
+           let m1 = asciiDigit(bytes[3]), let m2 = asciiDigit(bytes[4]) {
+            let hours = h1 * 10 + h2
+            let minutes = m1 * 10 + m2
+            guard hours <= 23, minutes <= 59 else { return nil }
+            let total = (hours * 60 + minutes) * 60
+            return bytes[0] == UInt8(ascii: "-") ? -total : total
+        }
+        switch token.uppercased() {
+        case "UTC", "GMT", "UT", "Z": return 0
+        case "EST", "CDT": return -5 * 3600
+        case "EDT": return -4 * 3600
+        case "CST", "MDT": return -6 * 3600
+        case "MST", "PDT": return -7 * 3600
+        case "PST": return -8 * 3600
+        case "CET": return 1 * 3600
+        case "CEST": return 2 * 3600
+        case "KST", "JST": return 9 * 3600
+        default: return nil
+        }
+    }
+
+    private static func monthNumber(_ token: Substring) -> Int? {
+        guard token.utf8.count == 3 else { return nil }
+        switch token.lowercased() {
+        case "jan": return 1
+        case "feb": return 2
+        case "mar": return 3
+        case "apr": return 4
+        case "may": return 5
+        case "jun": return 6
+        case "jul": return 7
+        case "aug": return 8
+        case "sep": return 9
+        case "oct": return 10
+        case "nov": return 11
+        case "dec": return 12
+        default: return nil
+        }
+    }
+
+    private static func parseASCIIInt(_ token: Substring) -> Int? {
+        guard !token.isEmpty else { return nil }
+        var value = 0
+        for byte in token.utf8 {
+            guard let digit = asciiDigit(byte) else { return nil }
+            value = value * 10 + digit
+        }
+        return value
+    }
+
+    private static func asciiDigit(_ byte: UInt8) -> Int? {
+        guard byte >= UInt8(ascii: "0"), byte <= UInt8(ascii: "9") else { return nil }
+        return Int(byte - UInt8(ascii: "0"))
+    }
+
+    /// Converts a civil Gregorian date/time + offset to a `Date` using Howard Hinnant's
+    /// exact days-from-civil algorithm (zero Foundation `Calendar` or `DateFormatter` work).
+    private static func epochDate(
+        year: Int, month: Int, day: Int,
+        hour: Int, minute: Int, second: Int,
+        tzOffsetSeconds: Int
+    ) -> Date? {
+        guard (1...9999).contains(year), (1...12).contains(month), (1...31).contains(day),
+              (0...23).contains(hour), (0...59).contains(minute), (0...60).contains(second)
+        else { return nil }
+        let adjustedYear = year - (month <= 2 ? 1 : 0)
+        let era = (adjustedYear >= 0 ? adjustedYear : adjustedYear - 399) / 400
+        let yoe = adjustedYear - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = Int64(era) * 146_097 + Int64(doe) - 719_468
+        let seconds = days * 86_400 + Int64(hour) * 3600 + Int64(minute) * 60 + Int64(second) - Int64(tzOffsetSeconds)
+        return Date(timeIntervalSince1970: TimeInterval(seconds))
+    }
+
+    // MARK: Cached DateFormatter fallbacks (rare named timezones & RFC 5322 output)
+
+    private static let fallbackLock = NSLock()
+
+    private static let fallbackFormatters: [DateFormatter] = [
         "EEE, d MMM yyyy HH:mm:ss Z",
         "d MMM yyyy HH:mm:ss Z",
         "EEE, d MMM yyyy HH:mm Z",
         "EEE, d MMM yyyy HH:mm:ss zzz",
         "d MMM yyyy HH:mm:ss zzz",
-    ]
+    ].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    private static let internalFallbackFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "d-MMM-yyyy HH:mm:ss Z"
+        return formatter
+    }()
+
+    private static let outputFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEE, d MMM yyyy HH:mm:ss Z"
+        return formatter
+    }()
 }

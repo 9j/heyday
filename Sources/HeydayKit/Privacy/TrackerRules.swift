@@ -32,6 +32,33 @@ enum TrackerRules {
     /// let senders use their own domain, and only the path gives them away. A
     /// parameter is one the address has to carry, for a service whose trackers
     /// have no path of their own.
+    /// Pre-parsed parts of one URL so matching against dozens of tracker rules
+    /// extracts host, path, and query items at most once per URL.
+    private struct URLParts {
+        let url: URL
+        let host: String
+        let path: String
+        private var loadedQueryItems: [URLQueryItem]?
+
+        init?(_ url: URL) {
+            guard let host = url.host?.lowercased() else { return nil }
+            self.url = url
+            self.host = host
+            self.path = url.path
+        }
+
+        func hostIsUnder(_ domain: String) -> Bool {
+            host == domain || host.hasSuffix("." + domain)
+        }
+
+        mutating func hasQueryParameter(_ name: String) -> Bool {
+            if loadedQueryItems == nil {
+                loadedQueryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            }
+            return loadedQueryItems?.contains(where: { $0.name == name }) ?? false
+        }
+    }
+
     private struct Address {
         let service: String
         let host: String?
@@ -45,10 +72,10 @@ enum TrackerRules {
             self.parameter = parameter
         }
 
-        func matches(_ url: URL) -> Bool {
-            if let host, !TrackerRules.host(of: url, isUnder: host) { return false }
-            if let path, !url.path.contains(path) { return false }
-            if let parameter, !TrackerRules.queryItems(of: url).contains(where: { $0.name == parameter }) { return false }
+        func matches(_ parts: inout URLParts) -> Bool {
+            if let host, !parts.hostIsUnder(host) { return false }
+            if let path, !parts.path.contains(path) { return false }
+            if let parameter, !parts.hasQueryParameter(parameter) { return false }
             return true
         }
     }
@@ -141,19 +168,22 @@ enum TrackerRules {
 
     /// The service whose open tracker an image address is, if it is a known one.
     static func openTracker(at url: URL) -> MailTracker? {
-        guard let host = url.host?.lowercased() else { return nil }
-        return openTrackers.first { $0.matches(url) }.map { MailTracker(kind: .pixel, service: $0.service, host: host) }
+        guard var parts = URLParts(url) else { return nil }
+        for rule in openTrackers where rule.matches(&parts) {
+            return MailTracker(kind: .pixel, service: rule.service, host: parts.host)
+        }
+        return nil
     }
 
     /// The click tracker a link goes through, known by name or by the look of its host.
     static func clickTracker(at url: URL) -> MailTracker? {
-        guard let host = url.host?.lowercased() else { return nil }
-        if let known = clickTrackers.first(where: { $0.matches(url) }) {
-            return MailTracker(kind: .link, service: known.service, host: host)
+        guard var parts = URLParts(url) else { return nil }
+        for rule in clickTrackers where rule.matches(&parts) {
+            return MailTracker(kind: .link, service: rule.service, host: parts.host)
         }
-        let labels = host.split(separator: ".")
+        let labels = parts.host.split(separator: ".")
         if labels.count > 2, trackerHostLabels.contains(String(labels[0])) {
-            return MailTracker(kind: .link, service: nil, host: host)
+            return MailTracker(kind: .link, service: nil, host: parts.host)
         }
         return nil
     }
@@ -201,7 +231,8 @@ enum TrackerRules {
 
     /// The address without the parameters that are only there to track.
     static func strippingTrackingParameters(_ url: URL) -> URL {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        guard url.query != nil,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let items = components.percentEncodedQueryItems
         else { return url }
         let kept = items.filter { item in
@@ -227,13 +258,16 @@ enum TrackerRules {
     /// put a personal mark in the path, and one who writes to you alone needs no
     /// mark at all.
     static func looksShared(imageAt url: URL) -> Bool {
-        guard let host = url.host?.lowercased() else { return false }
-        let labels = host.split(separator: ".")
+        guard var parts = URLParts(url) else { return false }
+        let labels = parts.host.split(separator: ".")
         if labels.count > 2, mailingHostLabels.contains(String(labels[0])) { return false }
-        if clickTrackers.contains(where: { $0.matches(url) }) { return false }
+        for rule in clickTrackers where rule.matches(&parts) { return false }
 
-        for parameter in queryItems(of: url) {
-            guard presentationParameters.contains(parameter.name.lowercased()), !looksGenerated(parameter.value ?? "") else { return false }
+        // Avoid constructing URLComponents when the URL has no query string at all.
+        if url.query != nil {
+            for parameter in queryItems(of: url) {
+                guard presentationParameters.contains(parameter.name.lowercased()), !looksGenerated(parameter.value ?? "") else { return false }
+            }
         }
         return true
     }

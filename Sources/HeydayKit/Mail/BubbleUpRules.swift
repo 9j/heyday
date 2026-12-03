@@ -58,6 +58,11 @@ public struct BubbleUpRules: Codable, Equatable, Sendable {
         entries[id]?.bubbleUp
     }
 
+    /// True when at least one conversation currently has a scheduled or active Bubble Up.
+    public var hasActiveBubbleUps: Bool {
+        entries.values.contains { $0.bubbleUp != nil }
+    }
+
     public mutating func schedule(_ bubbleUp: BubbleUp, for id: Conversation.ID, at time: Date) {
         entries[id] = Entry(bubbleUp: bubbleUp, changedAt: nextTimestamp(for: id, at: time))
     }

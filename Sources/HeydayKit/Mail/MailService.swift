@@ -82,6 +82,17 @@ public actor IMAPMailService: MailService {
         "BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT]<0.2048>"
     /// IMAP servers drop an idle connection after half an hour; ask again before that.
     private static let idlePatience: TimeInterval = 25 * 60
+    private static let maxCachedSummariesPerMailbox = 2_500
+
+    private struct CachedMailbox {
+        var uidValidity: UInt32?
+        var summaries: [UInt32: MessageSummary] = [:]
+    }
+
+    private struct ConnectionWaiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<Bool, Never>
+    }
 
     private let account: MailAccount
     private let credentials: any CredentialProvider
@@ -90,7 +101,12 @@ public actor IMAPMailService: MailService {
     private var session: IMAPSession?
     /// Whether a request has the shared connection, and the requests queued behind it.
     private var isConnectionTaken = false
-    private var waitingForConnection: [CheckedContinuation<Void, Never>] = []
+    private var nextWaiterID: UInt64 = 0
+    private var waitingForConnection: [ConnectionWaiter] = []
+    /// Per-mailbox summary cache keyed by UID and guarded by server `UIDVALIDITY`.
+    private var mailboxCaches: [String: CachedMailbox] = [:]
+    /// Bounded LRU cache of fetched RFC 5322 `FullMessage` values.
+    private var messageCache = FullMessageCache()
 
     public init(
         account: MailAccount,
@@ -129,37 +145,87 @@ public actor IMAPMailService: MailService {
     }
 
     public func summaries(in mailbox: String, olderThan uid: UInt32?, limit: Int) async throws(MailError) -> SummaryPage {
-        try await withSession { session throws(MailError) in
+        let batch: (
+            page: [UInt32],
+            hasMore: Bool,
+            fetchedRaw: [IMAPSession.Message],
+            freshFlags: [UInt32: Set<String>],
+            uidValidity: UInt32?
+        ) = try await withSession { session throws(MailError) in
             try await session.select(mailbox, readOnly: true)
+            let validity = await session.selectedUIDValidity
+            self.reconcileUIDValidity(validity, for: mailbox)
+
             var uids = try await session.search([.text("ALL")])
             if let uid { uids.removeAll { $0 >= uid } }
             let page = Array(uids.suffix(limit))
-            let fetched = try await session.fetch(page, items: Self.summaryItems)
-            return SummaryPage(
-                messages: fetched.map { Self.summary($0, in: mailbox) }.sorted { $0.id.uid > $1.id.uid },
-                hasMore: uids.count > page.count
-            )
+            guard !page.isEmpty else {
+                return (page, uids.count > page.count, [], [:], validity)
+            }
+
+            let cached = self.mailboxCaches[mailbox]?.summaries ?? [:]
+            let cachedUIDs = page.filter { cached[$0] != nil }
+            let missingUIDs = page.filter { cached[$0] == nil }
+
+            let freshFlags = cachedUIDs.isEmpty ? [:] : try await session.fetchFlags(cachedUIDs)
+            let fetchedRaw = missingUIDs.isEmpty ? [] : try await session.fetch(missingUIDs, items: Self.summaryItems)
+            return (page, uids.count > page.count, fetchedRaw, freshFlags, validity)
         }
+
+        // Parse newly fetched headers and previews after releasing the IMAP connection lock.
+        let parsedNew = await Self.parseSummaries(batch.fetchedRaw, in: mailbox)
+
+        var cache = mailboxCaches[mailbox] ?? CachedMailbox(uidValidity: batch.uidValidity)
+        if let validity = batch.uidValidity { cache.uidValidity = validity }
+        for (cachedUID, flags) in batch.freshFlags {
+            cache.summaries[cachedUID]?.isSeen = flags.contains("\\seen")
+        }
+        for summary in parsedNew {
+            cache.summaries[summary.id.uid] = summary
+        }
+        if cache.summaries.count > Self.maxCachedSummariesPerMailbox {
+            let kept = Set(cache.summaries.keys.sorted().suffix(Self.maxCachedSummariesPerMailbox))
+            cache.summaries = cache.summaries.filter { kept.contains($0.key) }
+        }
+        mailboxCaches[mailbox] = cache
+
+        let messages = batch.page.compactMap { cache.summaries[$0] }.sorted { $0.id.uid > $1.id.uid }
+        return SummaryPage(messages: messages, hasMore: batch.hasMore)
     }
 
     public func messages(_ ids: [MessageSummary.ID]) async throws(MailError) -> [FullMessage] {
+        guard !ids.isEmpty else { return [] }
         var loaded: [MessageSummary.ID: FullMessage] = [:]
-        for (mailbox, group) in Dictionary(grouping: ids, by: \.mailbox) {
-            let fetched = try await withSession { session throws(MailError) in
-                try await session.select(mailbox, readOnly: true)
-                return try await session.fetch(group.map(\.uid), items: "BODY.PEEK[]")
+        var missing: [MessageSummary.ID] = []
+        for id in ids {
+            if let cached = messageCache.get(id) {
+                loaded[id] = cached
+            } else {
+                missing.append(id)
             }
-            for message in fetched {
-                guard let raw = message.full else { continue }
-                let parsed = MIMEMessage(raw)
-                let id = MessageSummary.ID(mailbox: mailbox, uid: message.uid)
-                loaded[id] = FullMessage(
-                    summary: MessageSummary(id: id, flags: message.flags, received: message.received, headers: parsed.headers, partialBody: Data()),
-                    html: parsed.html,
-                    attachments: parsed.attachments,
-                    references: parsed.headers.messageIDs("references"),
-                    raw: raw
-                )
+        }
+        if missing.isEmpty {
+            return ids.compactMap { loaded[$0] }
+        }
+
+        for (mailbox, group) in Dictionary(grouping: missing, by: \.mailbox) {
+            let (fetched, invalidated) = try await withSession { session throws(MailError) -> ([IMAPSession.Message], Bool) in
+                try await session.select(mailbox, readOnly: true)
+                let validity = await session.selectedUIDValidity
+                let didReset = self.reconcileUIDValidity(validity, for: mailbox)
+                let uidsToFetch = didReset
+                    ? ids.filter { $0.mailbox == mailbox }.map(\.uid)
+                    : group.map(\.uid)
+                let fetched = try await session.fetch(uidsToFetch, items: "BODY.PEEK[]")
+                return (fetched, didReset)
+            }
+            if invalidated {
+                for id in ids where id.mailbox == mailbox { loaded[id] = nil }
+            }
+            let parsed = await Self.parseFullMessages(fetched, in: mailbox)
+            for full in parsed {
+                loaded[full.id] = full
+                messageCache.insert(full)
             }
         }
         return ids.compactMap { loaded[$0] }
@@ -199,6 +265,10 @@ public actor IMAPMailService: MailService {
                 try await session.select(mailbox, readOnly: false)
                 try await session.store(group.map(\.uid), flag: "\\Seen", set: seen)
             }
+            for id in group {
+                mailboxCaches[mailbox]?.summaries[id.uid]?.isSeen = seen
+                messageCache.updateSeen(seen, for: id)
+            }
         }
     }
 
@@ -208,6 +278,7 @@ public actor IMAPMailService: MailService {
 
     public func move(_ ids: [MessageSummary.ID], to mailbox: String) async throws(MailError) {
         for (source, group) in Dictionary(grouping: ids, by: \.mailbox) where source != mailbox {
+            var copiedOnly = false
             try await withSession { session throws(MailError) in
                 try await session.select(source, readOnly: false)
                 let uids = group.map(\.uid)
@@ -217,7 +288,11 @@ public actor IMAPMailService: MailService {
                     // Proton Mail Bridge (and some All Mail views) refuse removing a message
                     // from All Mail when applying a Label; UID COPY applies the label cleanly.
                     try await session.copy(uids, to: mailbox)
+                    copiedOnly = true
                 }
+            }
+            if !copiedOnly {
+                evict(group)
             }
         }
     }
@@ -243,6 +318,7 @@ public actor IMAPMailService: MailService {
                 try await session.select(mailbox, readOnly: false)
                 try await session.delete(group.map(\.uid))
             }
+            evict(group)
         }
     }
 
@@ -303,32 +379,71 @@ public actor IMAPMailService: MailService {
 
     /// Runs commands on the shared connection, dialling it if needed, once every
     /// request ahead of this one has finished. A connection that turns out to be dead
-    /// is replaced and the commands run once more.
+    /// is replaced and the commands run once more; a desynchronised (`.garbled`) socket
+    /// is closed so subsequent requests start cleanly.
     private func withSession<Value: Sendable>(
         _ commands: (IMAPSession) async throws(MailError) -> Value
     ) async throws(MailError) -> Value {
-        await takeConnection()
+        guard await takeConnection() else {
+            throw MailError(.unreachable, "Cancelled")
+        }
         defer { releaseConnection() }
+        if Task.isCancelled {
+            throw MailError(.unreachable, "Cancelled")
+        }
         if let session {
             do {
                 return try await commands(session)
             } catch {
+                if error.kind == .garbled {
+                    await session.close()
+                    self.session = nil
+                    throw error
+                }
                 guard error.kind == .unreachable else { throw error }
                 await session.close()
                 self.session = nil
+                if Task.isCancelled { throw error }
             }
         }
         let fresh = try await openSession()
         session = fresh
-        return try await commands(fresh)
+        do {
+            return try await commands(fresh)
+        } catch {
+            if error.kind == .unreachable || error.kind == .garbled {
+                await fresh.close()
+                self.session = nil
+            }
+            throw error
+        }
     }
 
-    private func takeConnection() async {
+    private func takeConnection() async -> Bool {
+        if Task.isCancelled { return false }
         guard isConnectionTaken else {
             isConnectionTaken = true
-            return
+            return true
         }
-        await withCheckedContinuation { waitingForConnection.append($0) }
+        let waiterID = nextWaiterID
+        nextWaiterID &+= 1
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                waitingForConnection.append(ConnectionWaiter(id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        guard let index = waitingForConnection.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waitingForConnection.remove(at: index)
+        waiter.continuation.resume(returning: false)
     }
 
     /// Hands the connection straight to the next request in line, if there is one.
@@ -336,8 +451,86 @@ public actor IMAPMailService: MailService {
         if waitingForConnection.isEmpty {
             isConnectionTaken = false
         } else {
-            waitingForConnection.removeFirst().resume()
+            waitingForConnection.removeFirst().continuation.resume(returning: true)
         }
+    }
+
+    // MARK: Cache coherence & parallel parsing
+
+    @discardableResult
+    private func reconcileUIDValidity(_ validity: UInt32?, for mailbox: String) -> Bool {
+        guard let validity else { return false }
+        if let existing = mailboxCaches[mailbox]?.uidValidity, existing != validity {
+            mailboxCaches[mailbox] = CachedMailbox(uidValidity: validity)
+            messageCache.removeAll(in: mailbox)
+            return true
+        }
+        if mailboxCaches[mailbox] == nil {
+            mailboxCaches[mailbox] = CachedMailbox(uidValidity: validity)
+        } else {
+            mailboxCaches[mailbox]?.uidValidity = validity
+        }
+        return false
+    }
+
+    private func evict(_ ids: [MessageSummary.ID]) {
+        for id in ids {
+            mailboxCaches[id.mailbox]?.summaries.removeValue(forKey: id.uid)
+            messageCache.remove(id)
+        }
+    }
+
+    private static func parseSummaries(_ raw: [IMAPSession.Message], in mailbox: String) async -> [MessageSummary] {
+        guard raw.count >= 16 else {
+            return raw.map { summary($0, in: mailbox) }
+        }
+        let chunkSize = max(8, (raw.count + 5) / 6)
+        return await withTaskGroup(of: [MessageSummary].self) { group in
+            for start in stride(from: 0, to: raw.count, by: chunkSize) {
+                let slice = Array(raw[start..<min(start + chunkSize, raw.count)])
+                group.addTask {
+                    slice.map { summary($0, in: mailbox) }
+                }
+            }
+            var parsed: [MessageSummary] = []
+            parsed.reserveCapacity(raw.count)
+            for await chunk in group {
+                parsed.append(contentsOf: chunk)
+            }
+            return parsed
+        }
+    }
+
+    private static func parseFullMessages(_ raw: [IMAPSession.Message], in mailbox: String) async -> [FullMessage] {
+        guard raw.count > 1 else {
+            return raw.compactMap { parseFullMessage($0, in: mailbox) }
+        }
+        return await withTaskGroup(of: FullMessage?.self) { group in
+            for item in raw {
+                group.addTask {
+                    parseFullMessage(item, in: mailbox)
+                }
+            }
+            var parsed: [FullMessage] = []
+            parsed.reserveCapacity(raw.count)
+            for await message in group {
+                if let message { parsed.append(message) }
+            }
+            return parsed
+        }
+    }
+
+    private static func parseFullMessage(_ message: IMAPSession.Message, in mailbox: String) -> FullMessage? {
+        guard let raw = message.full else { return nil }
+        let parsed = MIMEMessage(raw)
+        let id = MessageSummary.ID(mailbox: mailbox, uid: message.uid)
+        return FullMessage(
+            summary: MessageSummary(id: id, flags: message.flags, received: message.received, headers: parsed.headers, partialBody: Data()),
+            html: parsed.html,
+            attachments: parsed.attachments,
+            references: parsed.headers.messageIDs("references"),
+            raw: raw
+        )
     }
 
     // MARK: Mapping
@@ -381,6 +574,80 @@ public actor IMAPMailService: MailService {
         case "archive": return .archive
         case "all mail": return .all
         default: return nil
+        }
+    }
+}
+
+/// Bounded in-memory LRU cache of `FullMessage` instances keyed by `(mailbox, uid)`.
+struct FullMessageCache {
+    private struct Entry {
+        var message: FullMessage
+        let bytes: Int
+        var lastUsed: UInt64
+    }
+
+    private let maxBytes: Int
+    private let maxCount: Int
+    private var entries: [MessageSummary.ID: Entry] = [:]
+    private var totalBytes = 0
+    private var clock: UInt64 = 0
+
+    init(maxBytes: Int = 48 * 1024 * 1024, maxCount: Int = 120) {
+        self.maxBytes = maxBytes
+        self.maxCount = maxCount
+    }
+
+    mutating func get(_ id: MessageSummary.ID) -> FullMessage? {
+        guard var entry = entries[id] else { return nil }
+        clock &+= 1
+        entry.lastUsed = clock
+        entries[id] = entry
+        return entry.message
+    }
+
+    mutating func insert(_ message: FullMessage) {
+        let size = max(1, message.raw.count + message.html.utf8.count)
+        guard size <= maxBytes else { return }
+        if let existing = entries[message.id] {
+            totalBytes -= existing.bytes
+        }
+        clock &+= 1
+        entries[message.id] = Entry(message: message, bytes: size, lastUsed: clock)
+        totalBytes += size
+        evictIfNeeded()
+    }
+
+    mutating func updateSeen(_ seen: Bool, for id: MessageSummary.ID) {
+        guard var entry = entries[id] else { return }
+        var summary = entry.message.summary
+        summary.isSeen = seen
+        entry.message = FullMessage(
+            summary: summary,
+            html: entry.message.html,
+            attachments: entry.message.attachments,
+            references: entry.message.references,
+            raw: entry.message.raw
+        )
+        entries[id] = entry
+    }
+
+    mutating func remove(_ id: MessageSummary.ID) {
+        if let removed = entries.removeValue(forKey: id) {
+            totalBytes -= removed.bytes
+        }
+    }
+
+    mutating func removeAll(in mailbox: String) {
+        let victims = entries.keys.filter { $0.mailbox == mailbox }
+        for id in victims {
+            remove(id)
+        }
+    }
+
+    private mutating func evictIfNeeded() {
+        while (totalBytes > maxBytes || entries.count > maxCount),
+              let oldest = entries.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key {
+            remove(oldest)
         }
     }
 }

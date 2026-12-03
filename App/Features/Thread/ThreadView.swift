@@ -25,6 +25,14 @@ struct ThreadView: View {
     @Environment(\.compose) private var compose
     @Environment(\.horizontalSizeClass) private var widthClass
 
+    init(conversation: Conversation, workspace: Workspace, marksSeen: Bool) {
+        self.conversation = conversation
+        self.workspace = workspace
+        self.marksSeen = marksSeen
+        // Reuse any cached thread store immediately so returning to an email renders on frame 1.
+        _store = State(initialValue: workspace.cachedThread(for: ThreadRef(conversation)))
+    }
+
     private var subject: String {
         conversation.subject.isEmpty ? "(No Subject)" : conversation.subject
     }
@@ -81,10 +89,11 @@ struct ThreadView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .task {
-            let store = workspace.makeThread(ThreadRef(conversation))
+            let store = workspace.openThread(for: ThreadRef(conversation))
             self.store = store
-            translations = workspace.makeTranslations()
-            store.send(.opened)
+            if translations == nil {
+                translations = workspace.makeTranslations()
+            }
             if marksSeen { workspace.read(conversation) }
         }
         .focusedSceneValue(\.conversationTranslation, openMessages.isEmpty ? nil : ConversationTranslation(

@@ -46,6 +46,24 @@ extension Notification.Name {
         UIApplication.didBecomeActiveNotification
         #endif
     }
+
+    #if os(iOS)
+    /// Posted when iOS moves the app into the background.
+    static var appEnteredBackground: Notification.Name {
+        UIApplication.didEnterBackgroundNotification
+    }
+    #endif
+}
+
+enum PlatformLifecycle {
+    @MainActor
+    static var isApplicationInBackground: Bool {
+        #if os(iOS)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
 }
 
 extension View {

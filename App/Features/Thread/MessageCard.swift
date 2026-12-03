@@ -15,14 +15,14 @@ struct MessageCard: View {
         let showAllImages: () -> Void
         let loadAsSent: () -> Void
         let protect: () -> Void
-        let translate: () -> Void
-        let showOriginal: () -> Void
+        let translate: (() -> Void)?
+        let showOriginal: (() -> Void)?
         /// Receives the code of a language chosen for this message's translation.
-        let chooseLanguage: (String) -> Void
+        let chooseLanguage: ((String) -> Void)?
         /// Receives the message's paragraphs when its translation waits for them.
-        let paragraphs: ([String]) -> Void
-        let reply: () -> Void
-        let forward: () -> Void
+        let paragraphs: (([String]) -> Void)?
+        let reply: (() -> Void)?
+        let forward: (() -> Void)?
         let printMessage: () -> Void
         /// Non-nil when the conversation has more than one message.
         let printThread: (() -> Void)?
@@ -142,9 +142,9 @@ struct MessageCard: View {
         if let translation {
             TranslationNotice(
                 translation: translation,
-                onTranslate: actions.translate,
-                onShowOriginal: actions.showOriginal,
-                onChooseLanguage: actions.chooseLanguage
+                onTranslate: actions.translate ?? {},
+                onShowOriginal: actions.showOriginal ?? {},
+                onChooseLanguage: actions.chooseLanguage ?? { _ in }
             )
         }
         MessageBodyView(
@@ -158,7 +158,7 @@ struct MessageCard: View {
             translationReplacesOriginal: translationReplacesOriginal,
             onShowImage: actions.showImage,
             onOpenLink: open,
-            onParagraphs: actions.paragraphs
+            onParagraphs: actions.paragraphs ?? { _ in }
         )
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         if !message.attachments.isEmpty {
@@ -168,13 +168,21 @@ struct MessageCard: View {
 
     private var menu: some View {
         Menu {
-            Button("Reply", systemImage: "arrowshape.turn.up.left", action: actions.reply)
-            Button("Forward", systemImage: "arrowshape.turn.up.right", action: actions.forward)
-            Divider()
-            if translation?.isShown == true {
-                Button("Show Original", systemImage: "translate", action: actions.showOriginal)
-            } else {
-                Button("Translate", systemImage: "translate", action: actions.translate)
+            if actions.reply != nil || actions.forward != nil {
+                if let reply = actions.reply {
+                    Button("Reply", systemImage: "arrowshape.turn.up.left", action: reply)
+                }
+                if let forward = actions.forward {
+                    Button("Forward", systemImage: "arrowshape.turn.up.right", action: forward)
+                }
+                Divider()
+            }
+            if let translate = actions.translate, let showOriginal = actions.showOriginal {
+                if translation?.isShown == true {
+                    Button("Show Original", systemImage: "translate", action: showOriginal)
+                } else {
+                    Button("Translate", systemImage: "translate", action: translate)
+                }
             }
             if isShownAsSent {
                 Button("Protect Again", systemImage: "eye.slash", action: actions.protect)

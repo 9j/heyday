@@ -159,7 +159,7 @@ public struct MailboxGroup: Identifiable, Equatable, Sendable {
 }
 
 /// What a list shows of one message: its headers and the start of its text.
-public struct MessageSummary: Identifiable, Hashable, Sendable {
+public struct MessageSummary: Identifiable, Codable, Hashable, Sendable {
     public struct ID: Hashable, Codable, Sendable {
         public let mailbox: String
         public let uid: UInt32
@@ -249,7 +249,7 @@ public struct SummaryPage: Equatable, Sendable {
 }
 
 /// A message with its body.
-public struct FullMessage: Identifiable, Hashable, Sendable {
+public struct FullMessage: Identifiable, Codable, Hashable, Sendable {
     public let summary: MessageSummary
     public let html: String
     public let attachments: [Attachment]

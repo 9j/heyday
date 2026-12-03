@@ -132,6 +132,25 @@ private func message(
 
         #expect(try store.load() == rules)
     }
+
+    @Test func waitingSenderListSummaryFormatsOneTwoAndMoreSenders() {
+        let alice = EmailAddress(name: "Alice", address: "alice@example.com")
+        let bob = EmailAddress(name: "Bob", address: "bob@example.com")
+        let carol = EmailAddress(address: "carol@example.com")
+        let dan = EmailAddress(name: "Dan", address: "dan@example.com")
+
+        let waiting = rules.waitingSenders(in: [
+            message(4, from: alice, arrived: 40),
+            message(3, from: bob, arrived: 30),
+            message(2, from: carol, arrived: 20),
+            message(1, from: dan, arrived: 10),
+        ])
+
+        #expect(WaitingSender.senderListSummary(for: []) == "")
+        #expect(WaitingSender.senderListSummary(for: Array(waiting.prefix(1))) == "Alice")
+        #expect(WaitingSender.senderListSummary(for: Array(waiting.prefix(2))) == "Alice, Bob")
+        #expect(WaitingSender.senderListSummary(for: waiting) == "Alice, Bob + 2 more")
+    }
 }
 
 @Suite struct ConversationTests {

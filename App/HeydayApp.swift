@@ -3,7 +3,10 @@ import SwiftUI
 
 @main
 struct HeydayApp: App {
-    @State private var services = AppServices()
+    #if os(iOS)
+    @UIApplicationDelegateAdaptor(HeydayAppDelegate.self) private var appDelegate
+    #endif
+    @State private var services = AppServices.shared
 
     var body: some Scene {
         #if os(macOS)

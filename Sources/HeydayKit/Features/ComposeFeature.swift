@@ -145,7 +145,14 @@ public struct ComposeFeature: Feature {
 
     static func replyDraft(to original: FullMessage) -> Draft {
         var draft = Draft()
-        draft.to = original.summary.from?.address ?? ""
+        let replyTo = original.raw.isEmpty
+            ? []
+            : MIMEMessage(original.raw).headers.addresses("reply-to")
+        if !replyTo.isEmpty {
+            draft.to = replyTo.map(\.address).joined(separator: ", ")
+        } else {
+            draft.to = original.summary.from?.address ?? ""
+        }
         draft.subject = prefixed("Re:", original.summary.subject)
         draft.inReplyTo = original.summary.messageID
         draft.references = original.references + [original.summary.messageID].compactMap { $0 }
@@ -224,7 +231,10 @@ public struct ComposeFeature: Feature {
         return labels.count >= 2 && labels.allSatisfy { !$0.isEmpty }
     }
 
-    public static func effects(service: any MailService) -> EffectRunner<ComposeFeature> {
+    public static func effects(
+        service: any MailService,
+        onSent: (@Sendable (OutgoingMail) async -> Void)? = nil
+    ) -> EffectRunner<ComposeFeature> {
         { effect, send in
             switch effect {
             case .loadOriginal(let id):
@@ -235,7 +245,11 @@ public struct ComposeFeature: Feature {
                     return message
                 }))
             case .deliver(let mail):
-                await send(.sendFinished(await outcome { () throws(MailError) in try await service.send(mail) }))
+                let result = await outcome { () throws(MailError) in try await service.send(mail) }
+                if case .success = result {
+                    await onSent?(mail)
+                }
+                await send(.sendFinished(result))
             }
         }
     }

@@ -39,12 +39,18 @@ struct AccountSetupView: View {
     }
 
     private var primaryButtonTitle: String {
-        guard setup.authChoice == .oauth2 else { return "Connect" }
-        switch setup.oauthProvider {
-        case .fastmail: return "Sign In with Fastmail"
-        case .microsoft: return "Sign In with Microsoft"
-        case .google: return "Sign In with Google"
-        case .custom: return "Sign In with OAuth 2.0"
+        switch setup.authChoice {
+        case .password:
+            return "Connect"
+        case .protonNative:
+            return "Sign In to Proton Mail"
+        case .oauth2:
+            switch setup.oauthProvider {
+            case .fastmail: return "Sign In with Fastmail"
+            case .microsoft: return "Sign In with Microsoft"
+            case .google: return "Sign In with Google"
+            case .custom: return "Sign In with OAuth 2.0"
+            }
         }
     }
 
@@ -65,7 +71,7 @@ struct AccountSetupView: View {
                             Text("Add Your Mail Account")
                                 .font(.title2.weight(.semibold))
                                 .foregroundStyle(.primary)
-                            Text("Connect via OAuth 2.0 or an App Password")
+                            Text("Proton Mail Direct, OAuth 2.0, or App Password")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -78,35 +84,37 @@ struct AccountSetupView: View {
 
             signInSection
 
-            Section {
-                DisclosureGroup(isExpanded: $showsServers) {
-                    Group {
-                        Text("Incoming Mail (IMAP)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        server(\.imap)
-                        Text("Outgoing Mail (SMTP)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 4)
-                        server(\.smtp)
-                        Toggle("The server keeps a copy of what I send", isOn: binding(\.serverSavesSentMail))
+            if setup.authChoice != .protonNative {
+                Section {
+                    DisclosureGroup(isExpanded: $showsServers) {
+                        Group {
+                            Text("Incoming Mail (IMAP)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            server(\.imap)
+                            Text("Outgoing Mail (SMTP)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 4)
+                            server(\.smtp)
+                            Toggle("The server keeps a copy of what I send", isOn: binding(\.serverSavesSentMail))
+                        }
+                    } label: {
+                        HStack {
+                            Text("Server Settings")
+                            Spacer()
+                            Text(serversSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
-                } label: {
-                    HStack {
-                        Text("Server Settings")
-                        Spacer()
-                        Text(serversSummary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                } footer: {
+                    Text(setup.authChoice == .oauth2
+                        ? "OAuth tokens are stored in your keychain and refreshed automatically."
+                        : "The password is kept in your keychain.")
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            } footer: {
-                Text(setup.authChoice == .oauth2
-                    ? "OAuth tokens are stored in your keychain and refreshed automatically."
-                    : "The password is kept in your keychain.")
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if let problem {
@@ -242,7 +250,7 @@ struct AccountSetupView: View {
 
     private var signInSection: some View {
         Section {
-            if allowsPassword && allowsOAuth2 {
+            if setup.authChoice != .protonNative && allowsPassword && allowsOAuth2 {
                 Picker("Method", selection: authChoiceBinding) {
                     Text("Password").tag(AccountSetup.AuthChoice.password)
                     Text("OAuth 2.0").tag(AccountSetup.AuthChoice.oauth2)
@@ -250,12 +258,19 @@ struct AccountSetupView: View {
                 .pickerStyle(.segmented)
             }
 
-            TextField("Username", text: binding(\.username), prompt: Text("Usually your email address"))
-                .typedAsAnAddress()
+            TextField(
+                "Username",
+                text: binding(\.username),
+                prompt: Text(setup.authChoice == .protonNative ? "Optional — defaults to your email address" : "Usually your email address")
+            )
+            .typedAsAnAddress()
 
             switch setup.authChoice {
             case .password:
                 SecureField("Password", text: binding(\.password), prompt: Text(passwordPrompt))
+                    .onSubmit(onConnect)
+            case .protonNative:
+                SecureField("Proton Password", text: binding(\.password), prompt: Text("Your Proton account password"))
                     .onSubmit(onConnect)
             case .oauth2:
                 oauthFields
@@ -321,10 +336,13 @@ struct AccountSetupView: View {
     private var signInFooter: some View {
         let helpText: String? = switch setup.authChoice {
         case .password: activePreset?.passwordHelp
+        case .protonNative:
+            activePreset?.passwordHelp
+                ?? "Signs in directly to Proton Mail using local OpenPGP decryption — no Bridge required. 2FA and Two-Password Mode are prompted automatically. Your session is stored in your device keychain."
         case .oauth2: activePreset?.oauthHelp ?? defaultOAuthHelp(for: setup.oauthProvider)
         }
         let helpURL: URL? = switch setup.authChoice {
-        case .password: activePreset?.passwordHelpURL
+        case .password, .protonNative: activePreset?.passwordHelpURL
         case .oauth2: activePreset?.oauthHelpURL ?? defaultOAuthHelpURL(for: setup.oauthProvider)
         }
 
