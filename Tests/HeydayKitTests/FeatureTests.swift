@@ -138,6 +138,45 @@ private func page(_ uids: [UInt32], hasMore: Bool = false) -> SummaryPage {
         _ = feature.reduce(&state, .batchSelectionCleared)
         #expect(!state.isBatchSelecting)
     }
+
+    @Test func readingOneConversationReleasesItToPreviouslySeenWhenMovingToAnother() {
+        var state = NavigationFeature.State()
+
+        // Open and read conversation "a": it stays pinned in New for You while selected.
+        _ = feature.reduce(&state, .selectionChanged(["a"]))
+        _ = feature.reduce(&state, .conversationRead("a"))
+        #expect(state.readThisVisit == ["a"])
+
+        // Extending multi-selection while "a" remains selected keeps "a" steady.
+        _ = feature.reduce(&state, .selectionChanged(["a", "b"]))
+        #expect(state.readThisVisit == ["a"])
+
+        // Moving to read another conversation "b" releases "a" so it moves to Previously Seen.
+        _ = feature.reduce(&state, .selectionChanged(["b"]))
+        #expect(state.readThisVisit.isEmpty)
+
+        // A stale read event for an unselected conversation is ignored.
+        _ = feature.reduce(&state, .conversationRead("a"))
+        #expect(state.readThisVisit.isEmpty)
+
+        // Reading "b" keeps only "b" pinned until deselecting (e.g. Back on iPhone).
+        _ = feature.reduce(&state, .conversationRead("b"))
+        #expect(state.readThisVisit == ["b"])
+        _ = feature.reduce(&state, .selectionChanged([]))
+        #expect(state.readThisVisit.isEmpty)
+
+        // Entering batch selection or losing the selected row also releases readThisVisit.
+        _ = feature.reduce(&state, .selectionChanged(["c"]))
+        _ = feature.reduce(&state, .conversationRead("c"))
+        _ = feature.reduce(&state, .batchSelectionToggled("c"))
+        #expect(state.readThisVisit.isEmpty)
+
+        _ = feature.reduce(&state, .selectionChanged(["c"]))
+        _ = feature.reduce(&state, .conversationRead("c"))
+        _ = feature.reduce(&state, .conversationsLeft(listBefore: ["c", "d"], listAfter: ["d"]))
+        #expect(state.selection == ["d"])
+        #expect(state.readThisVisit.isEmpty)
+    }
 }
 
 @Suite struct MeboxSectionsTests {
