@@ -380,6 +380,32 @@ private func message(
         #expect(parsed.headers.text("subject") == "점심 어때요?")
         #expect(parsed.headers.addresses("from") == [EmailAddress(name: "박찬희", address: "me@example.kr")])
         #expect(parsed.html == "<div>금요일?</div>")
+        #expect(parsed.attachments.isEmpty)
+    }
+
+    @Test func attachmentsWrapInMultipartMixedAndRoundTripWithNonASCIIFilenames() {
+        var withFiles = mail
+        let pdfBytes = Data("%PDF-1.4\nhello binary \u{00}\u{ff}".utf8)
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        withFiles.attachments = [
+            Attachment(id: 0, filename: "견적서 2026.pdf", mimeType: "application/pdf", data: pdfBytes),
+            Attachment(id: 1, filename: "photo.png", mimeType: "image/png", data: pngBytes),
+        ]
+
+        let raw = withFiles.rfc5322(messageID: "<att123@example.kr>", date: Date(timeIntervalSince1970: 1_795_624_357))
+        let text = String(decoding: raw, as: UTF8.self)
+        #expect(text.contains("Content-Type: multipart/mixed; boundary=\"heyday-mixed-"))
+        #expect(text.contains("filename*=UTF-8''"))
+
+        let parsed = MIMEMessage(raw)
+        #expect(parsed.html == "<div>금요일?</div>")
+        #expect(parsed.attachments.count == 2)
+        #expect(parsed.attachments[0].filename == "견적서 2026.pdf")
+        #expect(parsed.attachments[0].mimeType == "application/pdf")
+        #expect(parsed.attachments[0].data == pdfBytes)
+        #expect(parsed.attachments[1].filename == "photo.png")
+        #expect(parsed.attachments[1].mimeType == "image/png")
+        #expect(parsed.attachments[1].data == pngBytes)
     }
 
     @Test func blindCopiesAreStillDelivered() {

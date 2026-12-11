@@ -902,6 +902,63 @@ private func page(_ uids: [UInt32], hasMore: Bool = false) -> SummaryPage {
         #expect(state.draft.to == "help@service.example")
         #expect(!MailAction.sent(recipientSummary: "Support").canBeTakenBack)
     }
+
+    @Test func attachmentsCanBeAddedRemovedForwardedAndEnforceTotalSizeLimit() {
+        let first = Attachment(id: 99, filename: "contract.pdf", mimeType: "application/pdf", data: Data(repeating: 0x41, count: 128))
+        let second = Attachment(id: 99, filename: "사진.png", mimeType: "image/png", data: Data(repeating: 0x42, count: 64))
+
+        var state = ComposeFeature.State(intent: .newMessage, sender: me)
+        _ = feature.reduce(&state, .edited(.to, "jane@example.com"))
+        _ = feature.reduce(&state, .attachmentsAdded([first, second]))
+        #expect(state.draft.attachments.count == 2)
+        #expect(state.draft.attachments[0].id != state.draft.attachments[1].id)
+        #expect(state.draft.totalAttachmentBytes == 192)
+
+        // Removing the first and adding another keeps IDs unique.
+        let removedID = state.draft.attachments[0].id
+        _ = feature.reduce(&state, .attachmentRemoved(removedID))
+        #expect(state.draft.attachments.map(\.filename) == ["사진.png"])
+
+        let third = Attachment(id: 0, filename: "notes.txt", mimeType: "text/plain", data: Data("hi".utf8))
+        _ = feature.reduce(&state, .attachmentsAdded([third]))
+        #expect(state.draft.attachments.count == 2)
+        #expect(Set(state.draft.attachments.map(\.id)).count == 2)
+
+        // Exceeding 25 MB rejects cleanly without mutating existing attachments.
+        let oversized = Attachment(
+            id: 0,
+            filename: "huge.bin",
+            mimeType: "application/octet-stream",
+            data: Data(count: OutgoingMail.maxTotalAttachmentBytes)
+        )
+        _ = feature.reduce(&state, .attachmentsAdded([oversized]))
+        #expect(state.phase == .editing(problem: .attachmentsTooLarge(limitBytes: OutgoingMail.maxTotalAttachmentBytes)))
+        #expect(state.draft.attachments.count == 2)
+
+        // Sending delivers the attached files.
+        let effects = feature.reduce(&state, .sendRequested)
+        guard case .deliver(let mail) = effects.first else {
+            Issue.record("expected .deliver effect")
+            return
+        }
+        #expect(mail.attachments.map(\.filename) == ["사진.png", "notes.txt"])
+
+        // Forwarding an email automatically carries its attachments.
+        let original = FullMessage(
+            summary: MessageSummary(
+                id: .init(mailbox: "INBOX", uid: 7),
+                from: EmailAddress(name: "Jane", address: "jane@example.com"),
+                subject: "Invoice"
+            ),
+            html: "<p>See attached</p>",
+            attachments: [first]
+        )
+        var fwd = ComposeFeature.State(intent: .forward(original.id), sender: me)
+        _ = feature.reduce(&fwd, .opened)
+        _ = feature.reduce(&fwd, .originalLoaded(.success(original)))
+        #expect(fwd.draft.attachments.map(\.filename) == ["contract.pdf"])
+        #expect(fwd.draft.attachments.first?.data == first.data)
+    }
 }
 
 @Suite struct ThreadFeatureTests {

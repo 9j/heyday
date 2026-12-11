@@ -1,5 +1,9 @@
 import HeydayKit
+#if !os(macOS)
+import PhotosUI
+#endif
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// One draft, for a new email, a reply or a forward: a window on a Mac, a sheet on
 /// iPhone and iPad. Closing it discards the draft.
@@ -35,8 +39,12 @@ private struct ComposeView: View {
     let onSelectAccount: (MailAccount.ID) -> Void
 
     @State private var store: Store<ComposeFeature>?
+    @State private var isImportingFiles = false
+    @State private var isLoadingAttachments = false
     #if !os(macOS)
     @State private var isConfirmingDiscard = false
+    @State private var isPickingPhotos = false
+    @State private var selectedPhotos: [PhotosPickerItem] = []
     #endif
     /// How many times sending was refused, for the device to answer each one.
     @State private var problemCount = 0
@@ -61,7 +69,10 @@ private struct ComposeView: View {
                         store: store,
                         activeAccountID: workspace.account.id,
                         availableAccounts: availableAccounts,
-                        onSelectAccount: onSelectAccount
+                        isLoadingAttachments: isLoadingAttachments,
+                        onSelectAccount: onSelectAccount,
+                        onPickFiles: { isImportingFiles = true },
+                        onDropFileURLs: attachFileURLs
                     )
                 }
             }
@@ -71,6 +82,9 @@ private struct ComposeView: View {
         #endif
         .navigationTitle(title)
         .toolbar {
+            ToolbarItem(placement: .automatic) {
+                attachToolbarItem
+            }
             ToolbarItem(placement: .primaryAction) {
                 // The button stays where it is while the email goes, so nothing
                 // in the bar jumps; its arrow gives way to the wait.
@@ -90,10 +104,34 @@ private struct ComposeView: View {
                 .sendButtonStyled()
                 .keyboardShortcut(.return, modifiers: .command)
                 .help("Send (⌘↩)")
-                .disabled(!canSend)
+                .disabled(!canSend || isLoadingAttachments)
                 .motion(Motion.response, value: isSending)
             }
         }
+        .fileImporter(
+            isPresented: $isImportingFiles,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                attachFileURLs(urls)
+            case .failure(let error):
+                store?.send(.attachmentFailed("Couldn’t open the file picker: \(error.localizedDescription)"))
+            }
+        }
+        #if !os(macOS)
+        .photosPicker(
+            isPresented: $isPickingPhotos,
+            selection: $selectedPhotos,
+            matching: .any(of: [.images, .videos])
+        )
+        .onChange(of: selectedPhotos) { _, items in
+            guard !items.isEmpty else { return }
+            selectedPhotos = []
+            attachPhotoItems(items)
+        }
+        #endif
         .sensoryFeedback(.success, trigger: store?.state.phase == .sent)
         .sensoryFeedback(.error, trigger: problemCount)
         .task(id: workspace.account.id) {
@@ -129,6 +167,82 @@ private struct ComposeView: View {
         #endif
     }
 
+    @ViewBuilder
+    private var attachToolbarItem: some View {
+        #if os(macOS)
+        Button {
+            isImportingFiles = true
+        } label: {
+            if isLoadingAttachments {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Label("Attach Files", systemImage: "paperclip")
+            }
+        }
+        .keyboardShortcut("a", modifiers: [.command, .shift])
+        .help("Attach Files (⇧⌘A)")
+        .disabled(!canSend || isLoadingAttachments)
+        #else
+        Menu {
+            Button("Choose Files…", systemImage: "folder") {
+                isImportingFiles = true
+            }
+            Button("Choose Photos…", systemImage: "photo.on.rectangle") {
+                isPickingPhotos = true
+            }
+        } label: {
+            if isLoadingAttachments {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Label("Attach", systemImage: "paperclip")
+            }
+        }
+        .disabled(!canSend || isLoadingAttachments)
+        #endif
+    }
+
+    private func attachFileURLs(_ urls: [URL]) {
+        let fileURLs = urls.filter(\.isFileURL)
+        guard !fileURLs.isEmpty, let store else { return }
+        let existingBytes = store.state.draft.totalAttachmentBytes
+        isLoadingAttachments = true
+        Task {
+            let outcome = await ComposeAttachmentLoader.loadFiles(from: fileURLs, existingBytes: existingBytes)
+            isLoadingAttachments = false
+            switch outcome {
+            case .success(let attachments):
+                store.send(.attachmentsAdded(attachments))
+            case .failure(let message):
+                store.send(.attachmentFailed(message))
+            }
+        }
+    }
+
+    #if !os(macOS)
+    private func attachPhotoItems(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty, let store else { return }
+        let existingCount = store.state.draft.attachments.count
+        let existingBytes = store.state.draft.totalAttachmentBytes
+        isLoadingAttachments = true
+        Task {
+            let outcome = await ComposeAttachmentLoader.loadPhotos(
+                from: items,
+                startingIndex: existingCount + 1,
+                existingBytes: existingBytes
+            )
+            isLoadingAttachments = false
+            switch outcome {
+            case .success(let attachments):
+                store.send(.attachmentsAdded(attachments))
+            case .failure(let message):
+                store.send(.attachmentFailed(message))
+            }
+        }
+    }
+    #endif
+
     private var canSend: Bool {
         if case .editing = store?.state.phase { true } else { false }
     }
@@ -150,6 +264,7 @@ private struct ComposeView: View {
     private var hasUnsentWriting: Bool {
         guard let state = store?.state, state.phase != .sent else { return false }
         return !state.draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !state.draft.attachments.isEmpty
     }
 
     private var title: String {
@@ -162,14 +277,18 @@ private struct ComposeView: View {
     }
 }
 
-/// The address rows, the message, and under it the original a reply or forward carries.
+/// The address rows, attachments, message body, and under it the original a reply or forward carries.
 private struct ComposeForm: View {
     let store: Store<ComposeFeature>
     let activeAccountID: MailAccount.ID
     let availableAccounts: [MailAccount]
+    let isLoadingAttachments: Bool
     let onSelectAccount: (MailAccount.ID) -> Void
+    let onPickFiles: () -> Void
+    let onDropFileURLs: ([URL]) -> Void
 
     @State private var showsCarbonCopies = false
+    @State private var isDropTargeted = false
     @FocusState private var focus: ComposeFeature.Field?
 
     private var state: ComposeFeature.State { store.state }
@@ -230,6 +349,9 @@ private struct ComposeForm: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if !state.draft.attachments.isEmpty {
+                        attachmentsSection
+                    }
                     bodyEditor
                     if let quoted = state.draft.quotedHTML, !quoted.isEmpty {
                         // The original travels with a reply or forward; show what will be sent.
@@ -244,8 +366,36 @@ private struct ComposeForm: View {
             .scrollDismissesKeyboard(.interactively)
             #endif
         }
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(HeydayTheme.rose, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .background(HeydayTheme.rose.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        Label("Drop Files to Attach", systemImage: "paperclip")
+                            .font(.headline)
+                            .foregroundStyle(HeydayTheme.rose)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .floatingSurface(in: Capsule())
+                    }
+                    .padding(10)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            let fileURLs = urls.filter(\.isFileURL)
+            guard !fileURLs.isEmpty else { return false }
+            onDropFileURLs(fileURLs)
+            return true
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
+        }
         .motion(Motion.layout, value: showsCopyRows)
         .motion(Motion.layout, value: state.phase)
+        .motion(Motion.layout, value: state.draft.attachments.map(\.id))
+        .motion(Motion.response, value: isDropTargeted)
         .background(Color.textBackground)
         .disabled(state.phase == .sending)
         .task {
@@ -253,6 +403,36 @@ private struct ComposeForm: View {
             // settling focus, and would otherwise take it straight back.
             try? await Task.sleep(for: .milliseconds(50))
             focus = state.draft.to.isEmpty ? .to : .body
+        }
+    }
+
+    private var attachmentsSection: some View {
+        let count = state.draft.attachments.count
+        let totalSize = ByteCountFormatter.string(
+            fromByteCount: Int64(state.draft.totalAttachmentBytes),
+            countStyle: .file
+        )
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label(
+                    count == 1 ? "1 Attachment · \(totalSize)" : "\(count) Attachments · \(totalSize)",
+                    systemImage: "paperclip"
+                )
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                Spacer()
+                Button("Add…", action: onPickFiles)
+                    .font(.caption.weight(.medium))
+                    .linkStyled()
+                    .disabled(isLoadingAttachments)
+            }
+            AttachmentStrip(
+                attachments: state.draft.attachments,
+                onRemove: { store.send(.attachmentRemoved($0.id)) },
+                onProblem: { store.send(.attachmentFailed($0)) }
+            )
+            Divider()
+                .padding(.top, 4)
         }
     }
 
@@ -317,6 +497,85 @@ private struct ComposeForm: View {
             // TextEditor insets its text by 5pt; pull it back in line with the rows above.
             .padding(.leading, -5)
     }
+}
+
+/// Loads local files or photos off the main actor with security-scoped access and size checks.
+private enum ComposeAttachmentLoader {
+    enum LoadOutcome: Sendable {
+        case success([Attachment])
+        case failure(String)
+    }
+
+    static func loadFiles(from urls: [URL], existingBytes: Int) async -> LoadOutcome {
+        await Task.detached(priority: .userInitiated) {
+            var loaded: [Attachment] = []
+            var runningTotal = existingBytes
+            let limit = OutgoingMail.maxTotalAttachmentBytes
+            let limitText = ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file)
+
+            for (offset, url) in urls.enumerated() {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+                let filename = url.lastPathComponent.isEmpty ? "Attachment" : url.lastPathComponent
+                do {
+                    let values = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentTypeKey])
+                    if values.isDirectory == true {
+                        return .failure("“\(filename)” is a folder. Compress it first to attach.")
+                    }
+                    if let fileSize = values.fileSize, runningTotal + fileSize > limit {
+                        return .failure("Attachments can’t exceed \(limitText) in total.")
+                    }
+                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                    if runningTotal + data.count > limit {
+                        return .failure("Attachments can’t exceed \(limitText) in total.")
+                    }
+                    runningTotal += data.count
+                    let mimeType = values.contentType?.preferredMIMEType
+                        ?? UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+                        ?? "application/octet-stream"
+                    loaded.append(Attachment(id: offset, filename: filename, mimeType: mimeType, data: data))
+                } catch {
+                    return .failure("Couldn’t read “\(filename)”: \(error.localizedDescription)")
+                }
+            }
+            return .success(loaded)
+        }.value
+    }
+
+    #if !os(macOS)
+    static func loadPhotos(
+        from items: [PhotosPickerItem],
+        startingIndex: Int,
+        existingBytes: Int
+    ) async -> LoadOutcome {
+        var loaded: [Attachment] = []
+        var runningTotal = existingBytes
+        let limit = OutgoingMail.maxTotalAttachmentBytes
+        let limitText = ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file)
+
+        for (offset, item) in items.enumerated() {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    return .failure("Couldn’t load one of the selected photos.")
+                }
+                if runningTotal + data.count > limit {
+                    return .failure("Attachments can’t exceed \(limitText) in total.")
+                }
+                runningTotal += data.count
+                let contentType = item.supportedContentTypes.first
+                let mimeType = contentType?.preferredMIMEType ?? "image/jpeg"
+                let ext = contentType?.preferredFilenameExtension ?? "jpg"
+                let prefix = contentType?.conforms(to: .movie) == true ? "Video" : "Photo"
+                let filename = "\(prefix)-\(startingIndex + offset).\(ext)"
+                loaded.append(Attachment(id: offset, filename: filename, mimeType: mimeType, data: data))
+            } catch {
+                return .failure("Couldn’t load photo: \(error.localizedDescription)")
+            }
+        }
+        return .success(loaded)
+    }
+    #endif
 }
 
 private extension View {

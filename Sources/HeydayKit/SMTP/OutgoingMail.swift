@@ -2,6 +2,9 @@ import Foundation
 
 /// An email ready to be sent.
 public struct OutgoingMail: Equatable, Sendable {
+    /// Conservative total attachment limit matching Proton Mail and major SMTP providers (25 MB).
+    public static let maxTotalAttachmentBytes = 25 * 1024 * 1024
+
     public var from: EmailAddress
     public var to: [EmailAddress]
     public var cc: [EmailAddress]
@@ -9,6 +12,7 @@ public struct OutgoingMail: Equatable, Sendable {
     public var subject: String
     public var textBody: String
     public var htmlBody: String
+    public var attachments: [Attachment]
     /// The message this one answers, and the conversation before it, so mail clients
     /// keep the reply in its thread.
     public var inReplyTo: String?
@@ -22,6 +26,7 @@ public struct OutgoingMail: Equatable, Sendable {
         subject: String,
         textBody: String,
         htmlBody: String,
+        attachments: [Attachment] = [],
         inReplyTo: String? = nil,
         references: [String] = []
     ) {
@@ -32,6 +37,7 @@ public struct OutgoingMail: Equatable, Sendable {
         self.subject = subject
         self.textBody = textBody
         self.htmlBody = htmlBody
+        self.attachments = attachments
         self.inReplyTo = inReplyTo
         self.references = references
     }
@@ -40,9 +46,11 @@ public struct OutgoingMail: Equatable, Sendable {
     public var recipients: [EmailAddress] { to + cc + bcc }
 
     /// The message as it goes over the wire: headers, then the body as both plain
-    /// text and HTML. Blind-copy recipients are deliberately absent from the headers.
+    /// text and HTML, plus any attachments wrapped in `multipart/mixed`. Blind-copy
+    /// recipients are deliberately absent from the headers.
     public func rfc5322(messageID: String, date: Date) -> Data {
-        let boundary = "heyday-\(messageID.filter { $0.isLetter || $0.isNumber }.prefix(24))"
+        let token = messageID.filter { $0.isLetter || $0.isNumber }.prefix(24)
+        let altBoundary = "heyday-\(token)"
         var headers = [
             "From: \(Self.header(from))",
             "To: \(to.map(Self.header).joined(separator: ", "))",
@@ -55,14 +63,11 @@ public struct OutgoingMail: Equatable, Sendable {
         ]
         if let inReplyTo { headers.append("In-Reply-To: \(inReplyTo)") }
         if !references.isEmpty { headers.append("References: \(references.joined(separator: " "))") }
-        headers += [
-            "MIME-Version: 1.0",
-            "Content-Type: multipart/alternative; boundary=\"\(boundary)\"",
-        ]
+        headers.append("MIME-Version: 1.0")
 
-        func part(_ type: String, _ content: String) -> String {
+        func textPart(_ type: String, _ content: String) -> String {
             """
-            --\(boundary)\r
+            --\(altBoundary)\r
             Content-Type: \(type); charset=utf-8\r
             Content-Transfer-Encoding: base64\r
             \r
@@ -70,8 +75,85 @@ public struct OutgoingMail: Equatable, Sendable {
 
             """
         }
-        let body = part("text/plain", textBody) + part("text/html", htmlBody) + "--\(boundary)--\r\n"
+        let alternativeBody = textPart("text/plain", textBody) + textPart("text/html", htmlBody) + "--\(altBoundary)--\r\n"
+
+        if attachments.isEmpty {
+            headers.append("Content-Type: multipart/alternative; boundary=\"\(altBoundary)\"")
+            return Data((headers.joined(separator: "\r\n") + "\r\n\r\n" + alternativeBody).utf8)
+        }
+
+        let mixedBoundary = "heyday-mixed-\(token)"
+        headers.append("Content-Type: multipart/mixed; boundary=\"\(mixedBoundary)\"")
+
+        var body = """
+        --\(mixedBoundary)\r
+        Content-Type: multipart/alternative; boundary="\(altBoundary)"\r
+        \r
+        \(alternativeBody)
+        """
+        for attachment in attachments {
+            let mimeType = Self.sanitizedMIMEType(attachment.mimeType)
+            let cleanName = Self.sanitizedFilename(attachment.filename)
+            let nameParams = Self.filenameParameters(key: "name", filename: cleanName)
+            let dispositionParams = Self.filenameParameters(key: "filename", filename: cleanName)
+            body += """
+            --\(mixedBoundary)\r
+            Content-Type: \(mimeType); \(nameParams)\r
+            Content-Disposition: attachment; \(dispositionParams)\r
+            Content-Transfer-Encoding: base64\r
+            \r
+            \(TransferEncoding.encodeBase64(attachment.data))\r
+
+            """
+        }
+        body += "--\(mixedBoundary)--\r\n"
         return Data((headers.joined(separator: "\r\n") + "\r\n\r\n" + body).utf8)
+    }
+
+    private static func sanitizedMIMEType(_ raw: String) -> String {
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: ";", with: "")
+        return trimmed.contains("/") ? trimmed : "application/octet-stream"
+    }
+
+    private static func sanitizedFilename(_ raw: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "/", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "attachment" : cleaned
+    }
+
+    /// Formats `key="..."` plus RFC 2231 `key*=UTF-8''...` when the filename contains non-ASCII characters.
+    private static func filenameParameters(key: String, filename: String) -> String {
+        if filename.allSatisfy({ $0.isASCII && $0 != "\"" && $0 != "\\" }) {
+            return "\(key)=\"\(filename)\""
+        }
+        let encodedWord = EncodedWord.encode(filename)
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let rfc2231 = percentEncodeRFC2231(filename)
+        return "\(key)=\"\(encodedWord)\"; \(key)*=UTF-8''\(rfc2231)"
+    }
+
+    private static func percentEncodeRFC2231(_ value: String) -> String {
+        var result = ""
+        for byte in value.utf8 {
+            let isUnreserved = (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || byte == 0x2D || byte == 0x2E || byte == 0x5F
+            if isUnreserved {
+                result.append(Character(UnicodeScalar(byte)))
+            } else {
+                result.append(String(format: "%%%02X", byte))
+            }
+        }
+        return result
     }
 
     /// `<random@sender-domain>`, unique to one message.

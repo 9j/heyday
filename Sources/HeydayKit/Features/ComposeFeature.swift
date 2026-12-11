@@ -31,12 +31,18 @@ public struct ComposeFeature: Feature {
         public var subject = ""
         /// Plain text, as typed.
         public var body = ""
+        /// Files to attach when sending.
+        public var attachments: [Attachment] = []
         /// The original message, carried under what was typed.
         public var quotedHTML: String?
         public var inReplyTo: String?
         public var references: [String] = []
 
         public init() {}
+
+        public var totalAttachmentBytes: Int {
+            attachments.reduce(0) { $0 + $1.data.count }
+        }
     }
 
     public enum Phase: Equatable, Sendable {
@@ -52,12 +58,17 @@ public struct ComposeFeature: Feature {
     public enum Problem: Error, Equatable, Sendable {
         case noRecipients
         case invalidAddress(String)
+        case attachmentsTooLarge(limitBytes: Int)
+        case attachmentFailed(String)
         case refused(MailError)
 
         public var userMessage: String {
             switch self {
             case .noRecipients: "Add at least one recipient."
             case .invalidAddress(let address): "“\(address)” isn’t an email address."
+            case .attachmentsTooLarge(let limitBytes):
+                "Attachments can’t exceed \(ByteCountFormatter.string(fromByteCount: Int64(limitBytes), countStyle: .file)) in total."
+            case .attachmentFailed(let detail): detail
             case .refused(let error): error.userMessage
             }
         }
@@ -71,6 +82,9 @@ public struct ComposeFeature: Feature {
         case opened
         case originalLoaded(Result<FullMessage, MailError>)
         case edited(Field, String)
+        case attachmentsAdded([Attachment])
+        case attachmentRemoved(Attachment.ID)
+        case attachmentFailed(String)
         case sendRequested
         case sendFinished(Result<Void, MailError>)
     }
@@ -116,6 +130,37 @@ public struct ComposeFeature: Feature {
             case .body: state.draft.body = text
             }
             state.phase = .editing(problem: nil)
+            return []
+
+        case .attachmentsAdded(let incoming):
+            guard case .editing = state.phase, !incoming.isEmpty else { return [] }
+            let incomingBytes = incoming.reduce(0) { $0 + $1.data.count }
+            if state.draft.totalAttachmentBytes + incomingBytes > OutgoingMail.maxTotalAttachmentBytes {
+                state.phase = .editing(problem: .attachmentsTooLarge(limitBytes: OutgoingMail.maxTotalAttachmentBytes))
+                return []
+            }
+            var nextID = (state.draft.attachments.map(\.id).max() ?? -1) + 1
+            for item in incoming {
+                state.draft.attachments.append(Attachment(
+                    id: nextID,
+                    filename: item.filename,
+                    mimeType: item.mimeType,
+                    data: item.data
+                ))
+                nextID += 1
+            }
+            state.phase = .editing(problem: nil)
+            return []
+
+        case .attachmentRemoved(let id):
+            guard case .editing = state.phase else { return [] }
+            state.draft.attachments.removeAll { $0.id == id }
+            state.phase = .editing(problem: nil)
+            return []
+
+        case .attachmentFailed(let detail):
+            guard case .editing = state.phase else { return [] }
+            state.phase = .editing(problem: .attachmentFailed(detail))
             return []
 
         case .sendRequested:
@@ -166,6 +211,9 @@ public struct ComposeFeature: Feature {
     static func forwardDraft(of original: FullMessage) -> Draft {
         var draft = Draft()
         draft.subject = prefixed("Fwd:", original.summary.subject)
+        draft.attachments = original.attachments.enumerated().map { index, attachment in
+            Attachment(id: index, filename: attachment.filename, mimeType: attachment.mimeType, data: attachment.data)
+        }
         let from = HTMLText.escape(original.summary.from?.formatted ?? "")
         let subject = HTMLText.escape(original.summary.subject)
         draft.quotedHTML = "<div><br></div><div>---------- Forwarded message ----------</div>"
@@ -192,6 +240,9 @@ public struct ComposeFeature: Feature {
             return .failure(.invalidAddress(invalid.address))
         }
         guard !(to + cc + bcc).isEmpty else { return .failure(.noRecipients) }
+        if draft.totalAttachmentBytes > OutgoingMail.maxTotalAttachmentBytes {
+            return .failure(.attachmentsTooLarge(limitBytes: OutgoingMail.maxTotalAttachmentBytes))
+        }
         let quotedText = draft.quotedHTML.map { "\n\n" + HTMLText.plainText(fromHTML: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         return .success(OutgoingMail(
             from: sender,
@@ -201,6 +252,7 @@ public struct ComposeFeature: Feature {
             subject: draft.subject.trimmingCharacters(in: .whitespacesAndNewlines),
             textBody: draft.body + quotedText,
             htmlBody: HTMLText.blocks(fromPlainText: draft.body) + (draft.quotedHTML ?? ""),
+            attachments: draft.attachments,
             inReplyTo: draft.inReplyTo,
             references: draft.references
         ))

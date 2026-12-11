@@ -241,6 +241,18 @@ public struct ProtonNativeBridge: ProtonNativeTransport {
         parentID: String?,
         externalID: String
     ) async throws(ProtonBridgeError) -> String {
+        let attachments = mail.attachments.map { attachment in
+            let filename = attachment.filename
+                .replacingOccurrences(of: "/", with: "-")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let mimeType = attachment.mimeType.trimmingCharacters(in: .whitespacesAndNewlines)
+            return SendAttachmentReq(
+                filename: filename.isEmpty ? "attachment" : filename,
+                mimeType: mimeType.isEmpty ? "application/octet-stream" : mimeType,
+                contentBase64: attachment.data.base64EncodedString(),
+                disposition: "attachment"
+            )
+        }
         let req = SendMessageReq(
             from: ProtonEmailAddress(name: mail.from.name, address: mail.from.address),
             to: mail.to.map { ProtonEmailAddress(name: $0.name, address: $0.address) },
@@ -250,7 +262,8 @@ public struct ProtonNativeBridge: ProtonNativeTransport {
             htmlBody: mail.htmlBody,
             textBody: mail.textBody,
             parentId: parentID,
-            externalId: externalID
+            externalId: externalID,
+            attachments: attachments.isEmpty ? nil : attachments
         )
         let res: MessageIDRes = try await callJSON(req) { json in
             json.withCString { proton_send_message(handle, $0) }
@@ -484,6 +497,13 @@ public struct ProtonNativeBridge: ProtonNativeTransport {
         let fromEmail: String
     }
 
+    private struct SendAttachmentReq: Encodable {
+        let filename: String
+        let mimeType: String
+        let contentBase64: String
+        let disposition: String
+    }
+
     private struct SendMessageReq: Encodable {
         let from: ProtonEmailAddress
         let to: [ProtonEmailAddress]
@@ -494,6 +514,7 @@ public struct ProtonNativeBridge: ProtonNativeTransport {
         let textBody: String
         let parentId: String?
         let externalId: String
+        let attachments: [SendAttachmentReq]?
     }
 
     private struct PollEventsReq: Encodable {
