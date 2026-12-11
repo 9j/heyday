@@ -146,21 +146,36 @@ extension Workspace {
             return true
 
         case .deliverToBox(let destination):
-            return deliverDropped(conversations, toBox: destination)
+            return deliver(conversations, toBox: destination)
 
         case .screenOut:
-            let senders = uniqueSenders(in: conversations).filter { sender in
-                rules.state.rules?.decision(for: sender) != .screenedOut
-            }
-            guard !senders.isEmpty else { return false }
-            for sender in senders {
-                decide(.screenedOut, for: sender)
-            }
-            return true
+            return screenOut(conversations)
         }
     }
 
-    private func deliverDropped(_ conversations: [Conversation], toBox destination: Destination) -> Bool {
+    /// Whether delivering `conversations` to `destination` (Mebox, The Feed, or Paper Trail)
+    /// would move them back to Inbox and/or change at least one sender's box routing.
+    func canDeliver(_ conversations: [Conversation], toBox destination: Destination) -> Bool {
+        guard !conversations.isEmpty, !areAllSentOrDrafts(conversations) else { return false }
+        let needsMoveToInbox = conversations.contains {
+            isInAppFolder(.setAside, $0) || canMove([$0], to: .inbox)
+        }
+        let needsRule = !sendersNeedingRule(in: conversations, for: destination).isEmpty
+        if destination == .mebox {
+            return needsMoveToInbox || needsRule
+        }
+        if needsRule { return true }
+        guard needsMoveToInbox else { return false }
+        return uniqueSenders(in: conversations).contains {
+            rules.state.rules?.decision(for: $0) == .approved(destination)
+        }
+    }
+
+    /// Routes `conversations` to a Heyday box (Mebox, The Feed, or Paper Trail):
+    /// returns any Set Aside or non-Inbox copies to Inbox and updates each sender's decision.
+    @discardableResult
+    func deliver(_ conversations: [Conversation], toBox destination: Destination) -> Bool {
+        guard !conversations.isEmpty, !areAllSentOrDrafts(conversations) else { return false }
         var didChange = false
 
         // 1. Return any Set Aside or non-Inbox conversations back to Inbox.
@@ -178,8 +193,43 @@ extension Workspace {
             didChange = true
         }
 
-        // 2. Route every dragged sender whose placement isn't already this box.
-        let sendersNeedingRule = uniqueSenders(in: conversations).filter { sender in
+        // 2. Route every sender whose placement isn't already this box.
+        for sender in sendersNeedingRule(in: conversations, for: destination) {
+            decide(.approved(destination), for: sender)
+            didChange = true
+        }
+
+        if didChange && isBatchSelecting {
+            clearBatchSelection()
+        }
+        return didChange
+    }
+
+    func canScreenOut(_ conversations: [Conversation]) -> Bool {
+        guard !conversations.isEmpty, !areAllSentOrDrafts(conversations) else { return false }
+        return uniqueSenders(in: conversations).contains { sender in
+            rules.state.rules?.decision(for: sender) != .screenedOut
+        }
+    }
+
+    @discardableResult
+    func screenOut(_ conversations: [Conversation]) -> Bool {
+        guard !conversations.isEmpty, !areAllSentOrDrafts(conversations) else { return false }
+        let senders = uniqueSenders(in: conversations).filter { sender in
+            rules.state.rules?.decision(for: sender) != .screenedOut
+        }
+        guard !senders.isEmpty else { return false }
+        for sender in senders {
+            decide(.screenedOut, for: sender)
+        }
+        if isBatchSelecting {
+            clearBatchSelection()
+        }
+        return true
+    }
+
+    private func sendersNeedingRule(in conversations: [Conversation], for destination: Destination) -> [EmailAddress] {
+        uniqueSenders(in: conversations).filter { sender in
             if rules.state.rules?.decision(for: sender) == .approved(destination) {
                 return false
             }
@@ -194,12 +244,14 @@ extension Workspace {
             }
             return true
         }
-        for sender in sendersNeedingRule {
-            decide(.approved(destination), for: sender)
-            didChange = true
-        }
+    }
 
-        return didChange
+    private func areAllSentOrDrafts(_ conversations: [Conversation]) -> Bool {
+        let excluded = Set([directory.path(for: .sent), directory.path(for: .drafts)].compactMap { $0 })
+        guard !excluded.isEmpty else { return false }
+        return conversations.allSatisfy { conversation in
+            !conversation.messageIDs.isEmpty && conversation.messageIDs.allSatisfy { excluded.contains($0.mailbox) }
+        }
     }
 
     private func uniqueSenders(in conversations: [Conversation]) -> [EmailAddress] {

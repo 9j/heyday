@@ -26,6 +26,28 @@ struct ConversationMenu: View {
             workspace.setSeen(!allSeen, conversations)
         }
 
+        let canMoveToMebox = workspace.canDeliver(conversations, toBox: .mebox)
+        let canMoveToFeed = workspace.canDeliver(conversations, toBox: .feed)
+        let canMoveToPaperTrail = workspace.canDeliver(conversations, toBox: .paperTrail)
+        if canMoveToMebox || canMoveToFeed || canMoveToPaperTrail {
+            Divider()
+            if canMoveToMebox {
+                Button("Move to Mebox", systemImage: "tray.full") {
+                    workspace.deliver(conversations, toBox: .mebox)
+                }
+            }
+            if canMoveToFeed {
+                Button("Move to The Feed", systemImage: "newspaper") {
+                    workspace.deliver(conversations, toBox: .feed)
+                }
+            }
+            if canMoveToPaperTrail {
+                Button("Move to Paper Trail", systemImage: "scroll") {
+                    workspace.deliver(conversations, toBox: .paperTrail)
+                }
+            }
+        }
+
         Divider()
 
         Button("Reply Later", systemImage: "clock") { workspace.move(conversations, to: .appFolder(.replyLater)) }
@@ -61,7 +83,7 @@ struct ConversationMenu: View {
                 }
             }
         }
-        Menu("Move to", systemImage: "folder") {
+        Menu("Move to Folder", systemImage: "folder") {
             Button("Inbox", systemImage: "tray") { workspace.move(conversations, to: .inbox) }
                 .disabled(!workspace.canMove(conversations, to: .inbox))
             if workspace.path(for: .role(.archive)) != nil {
@@ -122,13 +144,6 @@ struct ConversationMenu: View {
             }
         }
 
-        if let sender = single?.latest.from {
-            Divider()
-            Menu("Deliver \(sender.displayName) to", systemImage: "tray.and.arrow.down") {
-                DeliveryChoices(sender: sender, workspace: workspace)
-            }
-        }
-
         if let single {
             Divider()
             NotificationChoices(conversation: single, workspace: workspace)
@@ -136,6 +151,12 @@ struct ConversationMenu: View {
 
         Divider()
 
+        if workspace.canScreenOut(conversations) {
+            let label = single?.latest.from.map { "Screen Out \($0.displayName)" } ?? "Screen Out"
+            Button(label, systemImage: "hand.thumbsdown") {
+                workspace.screenOut(conversations)
+            }
+        }
         if workspace.canMove(conversations, to: .role(.spam)) {
             Button("Mark as Spam", systemImage: "xmark.bin") { workspace.move(conversations, to: .role(.spam)) }
         }
